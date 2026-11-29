@@ -1,7 +1,7 @@
 param(
     [string]$Configuration = "RELEASE",
     [switch]$SkipObjectRefresh,
-    [ValidateSet('default','ipc-peer')][string]$Variant = 'default'
+    [ValidateSet('default','ipc-peer','self-image')][string]$Variant = 'default'
 )
 
 $ErrorActionPreference = "Stop"

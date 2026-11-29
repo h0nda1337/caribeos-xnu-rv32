@@ -249,6 +249,7 @@
 #define RISCV32_LINUX_EROFS	30U
 #define RISCV32_LINUX_EPIPE	32U
 #define RISCV32_LINUX_ENAMETOOLONG 36U
+#define RISCV32_LINUX_ELOOP 40U
 #define RISCV32_LINUX_ERANGE	34U
 #define RISCV32_LINUX_ENOTSOCK	88U
 #define RISCV32_LINUX_EAFNOSUPPORT 97U
@@ -407,6 +408,8 @@
 #define RISCV32_LINUX_O_RDWR		2U
 #define RISCV32_LINUX_O_NONBLOCK	04000U
 #define RISCV32_LINUX_O_CLOEXEC	02000000U
+#define RISCV32_LINUX_O_NOFOLLOW 00400000U
+#define RISCV32_LINUX_O_DIRECTORY 00200000U
 #define RISCV32_LINUX_F_DUPFD	0U
 #define RISCV32_LINUX_F_GETFD	1U
 #define RISCV32_LINUX_F_SETFD	2U
@@ -4883,6 +4886,20 @@ riscv32_linux_copyout_link_target(uint32_t user_buf, uint32_t buf_size,
 }
 
 static boolean_t
+riscv32_linux_self_image(char *path, uint32_t size)
+{
+	riscv32_linux_process_t *process = riscv32_linux_process_current();
+
+	/* The executable comes from the committed exec, never from argv or cwd. */
+	if (!process || process->executable_path[0] != '/' ||
+	    riscv32_linux_strlen(process->executable_path) >= size) {
+		return FALSE;
+	}
+	riscv32_linux_copy_cstr(path, size, process->executable_path);
+	return TRUE;
+}
+
+static boolean_t
 riscv32_linux_sys_openat(riscv_saved_state_t *state)
 {
 	uint32_t dirfd = state->thread.x[RISCV_X_A0];
@@ -4908,6 +4925,23 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 	}
 	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
 
+	if (riscv32_linux_streq(path, "/proc/self/exe")) {
+		if ((flags & RISCV32_LINUX_O_NOFOLLOW) != 0) {
+			error = RISCV32_LINUX_ELOOP;
+		} else if ((flags & RISCV32_LINUX_O_DIRECTORY) != 0) {
+			error = RISCV32_LINUX_ENOTDIR;
+		} else if (accmode != RISCV32_LINUX_O_RDONLY) {
+			error = RISCV32_LINUX_EROFS;
+		} else if (flags & ~(RISCV32_LINUX_O_CLOEXEC | RISCV32_LINUX_O_NONBLOCK | 0x8000U)) {
+			error = RISCV32_LINUX_EINVAL;
+		} else if (!riscv32_linux_self_image(path, sizeof(path))) {
+			error = RISCV32_LINUX_ENOENT;
+		}
+		if (error) {
+			riscv32_linux_return_errno(state, error);
+			return TRUE;
+		}
+	}
 	if (riscv32_linux_streq(path, "/dev/caribe-graphics") ||
 	    riscv32_linux_streq(path, "/dev/caribe-ipc")) {
 		boolean_t native_ipc = riscv32_linux_streq(path, "/dev/caribe-ipc");
@@ -5111,8 +5145,12 @@ riscv32_linux_sys_readlinkat(riscv_saved_state_t *state)
 		return TRUE;
 	}
 	if (riscv32_linux_streq(path, "/proc/self/exe")) {
+		if (!riscv32_linux_self_image(target, sizeof(target))) {
+			riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
+			return TRUE;
+		}
 		if (!riscv32_linux_copyout_link_target(user_buf, buf_size,
-		    "/kernel.elf", &copied)) {
+		    target, &copied)) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 			return TRUE;
 		}
@@ -7756,6 +7794,19 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
+	if (riscv32_linux_streq(path, "/proc/self/exe")) {
+		if (!riscv32_linux_self_image(path, sizeof(path))) {
+			riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
+			return TRUE;
+		}
+		if (flags & RISCV32_LINUX_AT_SYMLINK_NOFOLLOW) {
+			if (!riscv32_linux_copyout_fd_link_stat64(user_stat, 0, path))
+				riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+			else
+				riscv32_linux_return_value(state, 0);
+			return TRUE;
+		}
+	}
 	if (riscv32_linux_streq(path, "/dev/null")) {
 		if (!riscv32_linux_copyout_null_stat64(user_stat)) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
@@ -7995,14 +8046,19 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 		return TRUE;
 	}
 	if (riscv32_linux_streq(path, "/proc/self/exe")) {
-		if (!riscv32_linux_copyout_statx(user_statx,
-		    RISCV32_LINUX_MODE_IFLNK | RISCV32_LINUX_MODE_0755, 0,
-		    11, 7)) {
-			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+		if (!riscv32_linux_self_image(path, sizeof(path))) {
+			riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 			return TRUE;
 		}
-		riscv32_linux_return_value(state, 0);
-		return TRUE;
+		if (flags & RISCV32_LINUX_AT_SYMLINK_NOFOLLOW) {
+			if (!riscv32_linux_copyout_statx(user_statx,
+			    RISCV32_LINUX_MODE_IFLNK | RISCV32_LINUX_MODE_0755, 0,
+			    riscv32_linux_strlen(path), 7))
+				riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+			else
+				riscv32_linux_return_value(state, 0);
+			return TRUE;
+		}
 	}
 	if (riscv32_linux_initrd_dir_exists(path)) {
 		if (!riscv32_linux_copyout_dir_statx(user_statx, 8)) {
