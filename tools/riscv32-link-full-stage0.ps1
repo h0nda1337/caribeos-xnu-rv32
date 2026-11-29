@@ -1,6 +1,7 @@
 param(
     [string]$Configuration = "RELEASE",
-    [switch]$SkipObjectRefresh
+    [switch]$SkipObjectRefresh,
+    [ValidateSet('default','ipc-peer')][string]$Variant = 'default'
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,9 +51,10 @@ $stubObj = Join-Path $build "full_stage0_stubs.o"
 $iokitProbeSrc = Join-Path $repo "osfmk\riscv32\iokit_stage0_probe.cpp"
 $iokitProbeObj = Join-Path $build "iokit_stage0_probe.o"
 $linker = Join-Path $repo "tools\riscv32-stage0.ld"
-$out = Join-Path $build "xnu-caribeos-rv32-full-stage0.elf"
-$map = Join-Path $build "xnu-caribeos-rv32-full-stage0.map"
-$log = Join-Path $build "xnu-caribeos-rv32-full-stage0.log"
+$base = if ($Variant -eq 'default') { 'xnu-caribeos-rv32-full-stage0' } else { "xnu-caribeos-rv32-$Variant" }
+$out = Join-Path $build "$base.elf"
+$map = Join-Path $build "$base.map"
+$log = Join-Path $build "$base.log"
 
 & riscv64-unknown-elf-gcc `
     -march=rv32imac_zicsr_zifencei -mabi=ilp32 `

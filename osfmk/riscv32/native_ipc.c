@@ -29,6 +29,7 @@
  * Created for the experimental CaribeOS XNU RV32 port on 2026-10-12.
  * Bounded message ports with scheduler waits and process-owned lifecycle.
  * Modified 2026-10-13: independent native-thread waits and preemption-safe locks.
+ * Modified 2026-11-28: stamp sender identity and attest owned message endpoints.
  */
 #include <machine/native_ipc.h>
 #include <machine/copyio.h>
@@ -57,11 +58,12 @@
 typedef struct {
     uint32_t owner, generation, count, limit, public_port;
     uint32_t read_sequence, write_sequence;
+    uint32_t last_sender, last_endpoint, bound_sender, bound_endpoint;
     uint32_t queue[CARIBE_IPC_MAX_QUEUE];
     char name[64];
 } caribe_ipc_port_t;
 typedef struct {
-    uint32_t used, code, size;
+    uint32_t used, code, size, sender, endpoint[2];
     uint8_t bytes[CARIBE_IPC_MAX_PAYLOAD];
 } ipc_message_t;
 static caribe_ipc_port_t ports[CARIBE_IPC_MAX_PORTS];
@@ -118,7 +120,14 @@ static void wake_port(caribe_ipc_port_t *port)
     thread_wakeup((event_t)&port->write_sequence);
 }
 
-static void delete_port_locked(uint32_t slot)
+/* Caller holds ipc_lock. The ID includes the generation, not just the slot. */
+static uint32_t owned_endpoint(uint32_t id, uint32_t pid)
+{
+    caribe_ipc_port_t *p = get_port(id);
+    return p && p->owner == pid ? id : 0;
+}
+
+static void clear_port_locked(uint32_t slot)
 {
     caribe_ipc_port_t *port = &ports[slot];
     uint32_t i;
@@ -130,8 +139,19 @@ static void delete_port_locked(uint32_t slot)
     port->count = 0;
     port->owner = 0;
     port->public_port = 0;
+    port->last_sender = port->last_endpoint = 0;
+    port->bound_sender = port->bound_endpoint = 0;
     memset(port->name, 0, sizeof(port->name));
     wake_port(port);
+}
+
+static void delete_port_locked(uint32_t slot)
+{
+    uint32_t i, endpoint = port_id(slot);
+    clear_port_locked(slot);
+    /* A bound channel cannot be the lifetime anchor for another channel. */
+    for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++)
+        if (ports[i].owner && ports[i].bound_endpoint == endpoint) clear_port_locked(i);
     /* Pool pressure can have blocked a sender to any other port. */
     for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
         __sync_add_and_fetch(&ports[i].write_sequence, 1U);
@@ -193,6 +213,7 @@ int riscv32_native_ipc_ioctl(uint32_t request, uint32_t user_arg)
     if (timeout > 60000000ULL) return IPC_INVAL;
     if (arg.flags & CARIBE_IPC_WAIT) {
         if (timeout == 0 || (arg.operation != CARIBE_IPC_SEND &&
+            arg.operation != CARIBE_IPC_SEND_ENDPOINTS && arg.operation != CARIBE_IPC_RECEIVE_PEER &&
             arg.operation != CARIBE_IPC_RECEIVE && arg.operation != CARIBE_IPC_PEEK)) return IPC_INVAL;
         nanoseconds_to_absolutetime(timeout * 1000ULL, &interval);
         deadline = mach_absolute_time() + interval;
@@ -234,7 +255,10 @@ retry:
         }
         goto output;
     }
-    if (arg.operation == CARIBE_IPC_CREATE || arg.operation == CARIBE_IPC_FIND) {
+    if (arg.operation == CARIBE_IPC_CREATE || arg.operation == CARIBE_IPC_CREATE_CHANNEL ||
+        arg.operation == CARIBE_IPC_CREATE_REPLY || arg.operation == CARIBE_IPC_FIND) {
+        caribe_ipc_port_t *listener = 0;
+        uint32_t reply_sender = 0;
         for (i = 0; i < sizeof(arg.name) && arg.name[i]; i++) { }
         if (i == sizeof(arg.name) || !arg.name[0]) {
             error = IPC_INVAL; goto done;
@@ -252,6 +276,20 @@ retry:
         if (!arg.limit || arg.limit > CARIBE_IPC_MAX_QUEUE) {
             error = IPC_INVAL; goto done;
         }
+        if (arg.operation == CARIBE_IPC_CREATE_CHANNEL) {
+            caribe_ipc_port_t *anchor = get_port(arg.ports);
+            listener = get_port(arg.id);
+            if (!listener || listener->owner != process->pid || listener->bound_endpoint ||
+                !anchor || anchor->bound_endpoint || anchor->owner == process->pid ||
+                anchor->owner != arg.owner || listener->last_sender != arg.owner ||
+                listener->last_endpoint != arg.ports) { error = IPC_PERM; goto done; }
+        }
+        if (arg.operation == CARIBE_IPC_CREATE_REPLY) {
+            caribe_ipc_port_t *dst = get_port(arg.id);
+            if (!dst || (!dst->public_port && dst->owner != process->pid &&
+                dst->bound_sender != process->pid)) { error = IPC_PERM; goto done; }
+            reply_sender = dst->owner;
+        }
         for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
             if (!ports[i].owner && ports[i].generation < 0x01ffffffU) {
                 ports[i].generation++;
@@ -262,6 +300,12 @@ retry:
                 }
                 ports[i].owner = process->pid;
                 ports[i].limit = arg.limit;
+                ports[i].bound_sender = reply_sender;
+                if (listener) {
+                    ports[i].bound_sender = arg.owner;
+                    ports[i].bound_endpoint = arg.ports;
+                    listener->last_sender = listener->last_endpoint = 0;
+                }
                 memcpy(ports[i].name, arg.name, sizeof(arg.name));
                 goto done;
             }
@@ -277,7 +321,7 @@ retry:
         break;
     case CARIBE_IPC_PUBLIC:
     case CARIBE_IPC_SET_SERVER:
-        if (port->owner != process->pid) { error = IPC_PERM; break; }
+        if (port->owner != process->pid || port->bound_sender) { error = IPC_PERM; break; }
         if (arg.operation == CARIBE_IPC_SET_SERVER && server_id && server_id != arg.id) {
             error = IPC_EXIST; break;
         }
@@ -300,7 +344,16 @@ retry:
         memcpy(arg.name, port->name, sizeof(arg.name));
         goto output;
     case CARIBE_IPC_SEND:
+    case CARIBE_IPC_SEND_ENDPOINTS:
+        if (port->bound_sender && port->bound_sender != process->pid && port->owner != process->pid) {
+            error = IPC_PERM; break;
+        }
         if (arg.size > CARIBE_IPC_MAX_PAYLOAD) { error = IPC_MSGSIZE; break; }
+        if (arg.operation == CARIBE_IPC_SEND_ENDPOINTS &&
+            ((arg.ports && !owned_endpoint(arg.ports, process->pid)) ||
+             (arg.messages && !owned_endpoint(arg.messages, process->pid)))) {
+            error = IPC_PERM; break;
+        }
         free_slot = CARIBE_IPC_MAX_MESSAGES;
         for (i = 0; i < CARIBE_IPC_MAX_MESSAGES; i++) {
             if (!messages[i].used) { free_slot = i; break; }
@@ -316,6 +369,9 @@ retry:
         messages[free_slot].used = 1;
         messages[free_slot].size = arg.size;
         messages[free_slot].code = arg.code;
+        messages[free_slot].sender = process->pid;
+        messages[free_slot].endpoint[0] = arg.operation == CARIBE_IPC_SEND_ENDPOINTS ? arg.ports : 0;
+        messages[free_slot].endpoint[1] = arg.operation == CARIBE_IPC_SEND_ENDPOINTS ? arg.messages : 0;
         port->queue[port->count++] = free_slot;
         sends++;
         __sync_add_and_fetch(&port->read_sequence, 1U);
@@ -323,6 +379,7 @@ retry:
         break;
     case CARIBE_IPC_PEEK:
     case CARIBE_IPC_RECEIVE:
+    case CARIBE_IPC_RECEIVE_PEER:
         if (port->owner != process->pid) { error = IPC_PERM; break; }
         if (!port->count) {
             sequence = &port->read_sequence;
@@ -335,6 +392,11 @@ retry:
             goto output;
         }
         if (arg.size < messages[i].size) { error = IPC_MSGSIZE; break; }
+        if (arg.operation == CARIBE_IPC_RECEIVE_PEER) {
+            arg.owner = messages[i].sender;
+            arg.ports = owned_endpoint(messages[i].endpoint[0], arg.owner);
+            arg.messages = owned_endpoint(messages[i].endpoint[1], arg.owner);
+        }
         arg.size = messages[i].size;
         arg.code = messages[i].code;
         if (arg.size && arg.buffer < user_arg + sizeof(arg) &&
@@ -345,6 +407,8 @@ retry:
             riscv32_copyout(&arg, user_arg, sizeof(arg))) {
             error = IPC_FAULT; break;
         }
+        port->last_sender = arg.operation == CARIBE_IPC_RECEIVE_PEER ? arg.owner : 0;
+        port->last_endpoint = arg.operation == CARIBE_IPC_RECEIVE_PEER ? arg.ports : 0;
         memset(&messages[i], 0, sizeof(messages[i]));
         for (j = 1; j < port->count; j++) port->queue[j-1] = port->queue[j];
         port->count--;
