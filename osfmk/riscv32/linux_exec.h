@@ -29,6 +29,7 @@
  * This file was created as part of the experimental CaribeOS RV32IMACSU
  * port of Apple XNU 2050.48.11 on 2026-07-14.
  * 2026-10-12: declare ownership-backed private mapping lifecycle interfaces.
+ * 2026-12-26: report private loans from the optional exec image pool.
  */
 
 #line 1
@@ -169,6 +170,10 @@ typedef struct riscv32_linux_exec_arena_stats {
 	uint32_t total_allocations;
 	uint32_t total_reuses;
 	uint32_t total_frees;
+	uint32_t frames;
+	uint32_t free_frames;
+	uint32_t borrowed;
+	uint32_t borrow_peak;
 } riscv32_linux_exec_arena_stats_t;
 
 typedef struct riscv32_linux_exec_transaction_stats {

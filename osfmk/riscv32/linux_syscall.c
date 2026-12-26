@@ -3263,6 +3263,16 @@ riscv32_linux_proc_caribe_resources_text(void)
 	    "user_pages", backing.in_use_pages);
 	riscv32_linux_resource_append_u32(&cursor, &remaining,
 	    "exec_arenas", arena.in_use);
+	if (arena.frames) {
+		riscv32_linux_resource_append_u32(&cursor, &remaining,
+		    "image_frames", arena.frames - arena.free_frames - arena.borrowed);
+		riscv32_linux_resource_append_u32(&cursor, &remaining,
+		    "image_free", arena.free_frames);
+		riscv32_linux_resource_append_u32(&cursor, &remaining,
+		    "image_loans", arena.borrowed);
+		riscv32_linux_resource_append_u32(&cursor, &remaining,
+		    "image_loans_peak", arena.borrow_peak);
+	}
 	riscv32_linux_resource_append_u32(&cursor, &remaining,
 	    "fd_refs", ofd.references);
 	riscv32_linux_resource_append_u32(&cursor, &remaining,

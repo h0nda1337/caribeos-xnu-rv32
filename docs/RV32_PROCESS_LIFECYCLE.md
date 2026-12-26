@@ -82,6 +82,27 @@ la reserva atomica con un solo banco libre, el rechazo sin espacio,
 cuatro rollbacks por interprete inexistente, cuatro ejecuciones reales de
 `ld-caribe` y la recuperacion de los ocho bancos antes de iniciar la GUI.
 
+### Perfil de Terminal
+
+Con `native-exec-pool` la misma reserva de 17 MiB contiene 12 pilas de
+128 KiB y 3.968 marcos de 4 KiB. Cada imagen conserva el limite de 512
+paginas, ahora dispersas. El plan ELF de la imagen y el de su interprete
+se contabilizan juntos bajo el lock de arena antes de crear el pmap.
+Se conserva la reserva de ocho bancos sin este argumento de arranque.
+
+Al agotarse las 1.024 paginas de backing privado, fork y mmap pueden pedir
+marcos libres al pool sin aumentar el limite privado por proceso. El orden
+de locks es backing y luego arena. Cada prestamo conserva el PID; la
+invalidacion del mapeo precede al borrado y al retorno del marco. En
+`/proc/caribe/resources`, image_frames + image_loans + image_free = 3968.
+image_loans_peak conserva el maximo observado en ese arranque.
+
+El perfil del runtime `pool-check` comprueba los dos modos y el rollback de
+PT_INTERP. Llena el pool dos veces con siete procesos de 500 paginas de BSS
+y dos pequenos; en medio verifica nueve mmap de 160 paginas con patrones
+privados y devolucion completa de los prestamos. El banco anterior no se
+libera antes del commit ni se utiliza como destino de la nueva imagen.
+
 ## Exit
 
 `exit` y `exit_group` comparten la ruta actual de proceso de un thread:
