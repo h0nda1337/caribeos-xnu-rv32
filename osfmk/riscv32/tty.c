@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * This file was created as part of the experimental CaribeOS RV32IMACSU
  * port of Apple XNU 2050.48.11 on 2026-07-14.
+ * 2026-12-26: share locked line discipline with the native PTY, keeping UART state local.
  */
 
 #line 1
@@ -41,7 +42,8 @@
 #include <machine/linux_signal.h>
 #include <machine/machine_routines.h>
 #include <machine/plic.h>
-#include <machine/tty.h>
+#include "tty_line.h"
+#include "pty.h"
 #include <string.h>
 
 #define RISCV32_TTY_UART_DEFAULT	0x10000000U
@@ -67,82 +69,11 @@
 #define RISCV32_TTY_FCR_CLEAR_TX 0x04U
 #define RISCV32_TTY_FCR_TRIGGER1 0x00U
 
-#define RISCV32_TTY_INPUT_SIZE	2048U
-#define RISCV32_TTY_LINE_SIZE	256U
-#define RISCV32_TTY_ECHO_SIZE	512U
 #define RISCV32_TTY_IRQ_BUDGET	512U
-#define RISCV32_TTY_READ_CHUNK	256U
-
-#define RISCV32_TTY_IFLAG_IGNCR	0x00000080U
-#define RISCV32_TTY_IFLAG_ICRNL	0x00000100U
-#define RISCV32_TTY_OFLAG_OPOST	0x00000001U
-#define RISCV32_TTY_OFLAG_ONLCR	0x00000004U
-#define RISCV32_TTY_LFLAG_ISIG	0x00000001U
-#define RISCV32_TTY_LFLAG_ICANON 0x00000002U
-#define RISCV32_TTY_LFLAG_ECHO	0x00000008U
-#define RISCV32_TTY_LFLAG_ECHOE	0x00000010U
-#define RISCV32_TTY_LFLAG_ECHOK	0x00000020U
-#define RISCV32_TTY_LFLAG_NOFLSH 0x00000080U
-#define RISCV32_TTY_CC_VINTR	0U
-#define RISCV32_TTY_CC_VQUIT	1U
-#define RISCV32_TTY_CC_VERASE	2U
-#define RISCV32_TTY_CC_VKILL	3U
-#define RISCV32_TTY_CC_VEOF	4U
-#define RISCV32_TTY_CC_VTIME	5U
-#define RISCV32_TTY_CC_VMIN	6U
-#define RISCV32_TTY_CC_VSUSP	10U
-#define RISCV32_TTY_CC_OFFSET	17U
-
-#define RISCV32_TTY_EINTR	4U
-#define RISCV32_TTY_EAGAIN	11U
-#define RISCV32_TTY_EFAULT	14U
-#define RISCV32_TTY_SIGINT	2U
-#define RISCV32_TTY_SIGQUIT	3U
-#define RISCV32_TTY_SIGTSTP	20U
-
-typedef struct riscv32_tty_state {
-	uint32_t uart_base;
-	uint32_t uart_irq;
-	uint8_t termios[RISCV32_TTY_TERMIOS_SIZE];
-	uint8_t input[RISCV32_TTY_INPUT_SIZE];
-	uint8_t input_eol[RISCV32_TTY_INPUT_SIZE];
-	uint32_t input_head;
-	uint32_t input_tail;
-	uint32_t input_count;
-	uint8_t line[RISCV32_TTY_LINE_SIZE];
-	uint32_t line_count;
-	uint32_t eof_pending;
-	uint8_t echo[RISCV32_TTY_ECHO_SIZE];
-	uint32_t echo_head;
-	uint32_t echo_tail;
-	uint32_t echo_count;
-	uint32_t input_sequence;
-	uint32_t foreground_pgid;
-	uint32_t session_id;
-	riscv32_tty_stats_t stats;
-} riscv32_tty_state_t;
 
 static riscv32_tty_state_t riscv32_tty;
 static decl_simple_lock_data(, riscv32_tty_lock)
 static volatile uint32_t riscv32_tty_init_state;
-
-static uint32_t
-riscv32_tty_get_u32(const uint8_t *bytes, uint32_t offset)
-{
-	return (uint32_t)bytes[offset] |
-	    ((uint32_t)bytes[offset + 1U] << 8) |
-	    ((uint32_t)bytes[offset + 2U] << 16) |
-	    ((uint32_t)bytes[offset + 3U] << 24);
-}
-
-static void
-riscv32_tty_put_u32(uint8_t *bytes, uint32_t offset, uint32_t value)
-{
-	bytes[offset] = (uint8_t)value;
-	bytes[offset + 1U] = (uint8_t)(value >> 8);
-	bytes[offset + 2U] = (uint8_t)(value >> 16);
-	bytes[offset + 3U] = (uint8_t)(value >> 24);
-}
 
 static boolean_t
 riscv32_tty_lock_irqsave(void)
@@ -172,41 +103,42 @@ riscv32_tty_uart_write(uint32_t offset, uint8_t value)
 	*(volatile uint8_t *)(uintptr_t)(riscv32_tty.uart_base + offset) = value;
 }
 
-static void
-riscv32_tty_set_default_termios(void)
+void
+riscv32_tty_set_default_termios(riscv32_tty_state_t *tty)
 {
 	static const uint8_t cc[19] = {
 		3, 28, 127, 21, 4, 0, 1, 0, 17, 19,
 		26, 0, 18, 15, 23, 22, 0, 0, 0
 	};
 
-	memset(riscv32_tty.termios, 0, sizeof(riscv32_tty.termios));
-	riscv32_tty_put_u32(riscv32_tty.termios, 0U, 0x00000502U);
-	riscv32_tty_put_u32(riscv32_tty.termios, 4U, 0x00000005U);
-	riscv32_tty_put_u32(riscv32_tty.termios, 8U, 0x00000cbfU);
-	riscv32_tty_put_u32(riscv32_tty.termios, 12U, 0x00008a3bU);
-	memcpy(&riscv32_tty.termios[RISCV32_TTY_CC_OFFSET], cc, sizeof(cc));
+	tty->echo_capacity = RISCV32_TTY_ECHO_SIZE;
+	memset(tty->termios, 0, sizeof(tty->termios));
+	riscv32_tty_put_u32(tty->termios, 0U, 0x00000502U);
+	riscv32_tty_put_u32(tty->termios, 4U, 0x00000005U);
+	riscv32_tty_put_u32(tty->termios, 8U, 0x00000cbfU);
+	riscv32_tty_put_u32(tty->termios, 12U, 0x00008a3bU);
+	memcpy(&tty->termios[RISCV32_TTY_CC_OFFSET], cc, sizeof(cc));
 }
 
 static void
-riscv32_tty_echo_enqueue_locked(uint8_t byte)
+riscv32_tty_echo_enqueue_locked(riscv32_tty_state_t *tty, uint8_t byte)
 {
-	uint32_t oflag = riscv32_tty_get_u32(riscv32_tty.termios, 4U);
+	uint32_t oflag = riscv32_tty_get_u32(tty->termios, 4U);
 
 	if (byte == '\n' && (oflag & (RISCV32_TTY_OFLAG_OPOST |
 	    RISCV32_TTY_OFLAG_ONLCR)) == (RISCV32_TTY_OFLAG_OPOST |
 	    RISCV32_TTY_OFLAG_ONLCR)) {
-		riscv32_tty_echo_enqueue_locked('\r');
+		riscv32_tty_echo_enqueue_locked(tty, '\r');
 	}
-	if (riscv32_tty.echo_count == RISCV32_TTY_ECHO_SIZE) {
-		riscv32_tty.stats.echo_drops++;
+	if (tty->echo_count == tty->echo_capacity) {
+		tty->stats.echo_drops++;
 		return;
 	}
-	riscv32_tty.echo[riscv32_tty.echo_tail] = byte;
-	riscv32_tty.echo_tail = (riscv32_tty.echo_tail + 1U) %
-	    RISCV32_TTY_ECHO_SIZE;
-	riscv32_tty.echo_count++;
-	riscv32_tty.stats.echo_bytes++;
+	tty->echo[tty->echo_tail] = byte;
+	tty->echo_tail = (tty->echo_tail + 1U) %
+	    tty->echo_capacity;
+	tty->echo_count++;
+	tty->stats.echo_bytes++;
 }
 
 static void
@@ -233,65 +165,65 @@ riscv32_tty_tx_drain_locked(void)
 }
 
 static boolean_t
-riscv32_tty_input_enqueue_locked(uint8_t byte, boolean_t eol)
+riscv32_tty_input_enqueue_locked(riscv32_tty_state_t *tty, uint8_t byte, boolean_t eol)
 {
-	if (riscv32_tty.input_count == RISCV32_TTY_INPUT_SIZE) {
-		riscv32_tty.stats.input_overruns++;
+	if (tty->input_count == RISCV32_TTY_INPUT_SIZE) {
+		tty->stats.input_overruns++;
 		return FALSE;
 	}
-	riscv32_tty.input[riscv32_tty.input_tail] = byte;
-	riscv32_tty.input_eol[riscv32_tty.input_tail] = eol ? 1U : 0U;
-	riscv32_tty.input_tail = (riscv32_tty.input_tail + 1U) %
+	tty->input[tty->input_tail] = byte;
+	tty->input_eol[tty->input_tail] = eol ? 1U : 0U;
+	tty->input_tail = (tty->input_tail + 1U) %
 	    RISCV32_TTY_INPUT_SIZE;
-	riscv32_tty.input_count++;
+	tty->input_count++;
 	return TRUE;
 }
 
 static boolean_t
-riscv32_tty_commit_line_locked(boolean_t append_newline)
+riscv32_tty_commit_line_locked(riscv32_tty_state_t *tty, boolean_t append_newline)
 {
-	uint32_t needed = riscv32_tty.line_count + (append_newline ? 1U : 0U);
+	uint32_t needed = tty->line_count + (append_newline ? 1U : 0U);
 	uint32_t i;
 
 	if (needed == 0U) {
-		riscv32_tty.eof_pending++;
-		riscv32_tty.input_sequence++;
+		tty->eof_pending++;
+		tty->input_sequence++;
 		return TRUE;
 	}
-	if (needed > RISCV32_TTY_INPUT_SIZE - riscv32_tty.input_count) {
-		riscv32_tty.stats.input_overruns++;
+	if (needed > RISCV32_TTY_INPUT_SIZE - tty->input_count) {
+		tty->stats.input_overruns++;
 		return FALSE;
 	}
-	for (i = 0U; i < riscv32_tty.line_count; i++) {
-		(void)riscv32_tty_input_enqueue_locked(riscv32_tty.line[i],
-		    !append_newline && i + 1U == riscv32_tty.line_count);
+	for (i = 0U; i < tty->line_count; i++) {
+		(void)riscv32_tty_input_enqueue_locked(tty, tty->line[i],
+		    !append_newline && i + 1U == tty->line_count);
 	}
 	if (append_newline) {
-		(void)riscv32_tty_input_enqueue_locked('\n', TRUE);
+		(void)riscv32_tty_input_enqueue_locked(tty, '\n', TRUE);
 	}
-	riscv32_tty.line_count = 0U;
-	riscv32_tty.input_sequence++;
-	riscv32_tty.stats.input_lines++;
+	tty->line_count = 0U;
+	tty->input_sequence++;
+	tty->stats.input_lines++;
 	return TRUE;
 }
 
-static boolean_t
-riscv32_tty_receive_locked(uint8_t byte, uint32_t *signal_out,
+boolean_t
+riscv32_tty_receive_locked(riscv32_tty_state_t *tty, uint8_t byte, uint32_t *signal_out,
     uint32_t *pgid_out, uint32_t *sid_out)
 {
-	uint32_t iflag = riscv32_tty_get_u32(riscv32_tty.termios, 0U);
-	uint32_t lflag = riscv32_tty_get_u32(riscv32_tty.termios, 12U);
-	uint8_t erase = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint32_t iflag = riscv32_tty_get_u32(tty->termios, 0U);
+	uint32_t lflag = riscv32_tty_get_u32(tty->termios, 12U);
+	uint8_t erase = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VERASE];
-	uint8_t kill = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint8_t kill = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VKILL];
-	uint8_t eof = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint8_t eof = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VEOF];
-	uint8_t intr = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint8_t intr = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VINTR];
-	uint8_t quit = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint8_t quit = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VQUIT];
-	uint8_t suspend = riscv32_tty.termios[RISCV32_TTY_CC_OFFSET +
+	uint8_t suspend = tty->termios[RISCV32_TTY_CC_OFFSET +
 	    RISCV32_TTY_CC_VSUSP];
 	uint32_t signal = 0U;
 
@@ -299,7 +231,7 @@ riscv32_tty_receive_locked(uint8_t byte, uint32_t *signal_out,
 	*pgid_out = 0U;
 	*sid_out = 0U;
 
-	riscv32_tty.stats.rx_bytes++;
+	tty->stats.rx_bytes++;
 	if (byte == '\r') {
 		if ((iflag & RISCV32_TTY_IFLAG_IGNCR) != 0U) {
 			return FALSE;
@@ -314,88 +246,87 @@ riscv32_tty_receive_locked(uint8_t byte, uint32_t *signal_out,
 		    (byte == quit ? RISCV32_TTY_SIGQUIT :
 		    RISCV32_TTY_SIGTSTP);
 		if ((lflag & RISCV32_TTY_LFLAG_ECHO) != 0U) {
-			riscv32_tty_echo_enqueue_locked('^');
-			riscv32_tty_echo_enqueue_locked((uint8_t)(byte + '@'));
-			riscv32_tty_echo_enqueue_locked('\n');
+			riscv32_tty_echo_enqueue_locked(tty, '^');
+			riscv32_tty_echo_enqueue_locked(tty, (uint8_t)(byte + '@'));
+			riscv32_tty_echo_enqueue_locked(tty, '\n');
 		}
 		if ((lflag & RISCV32_TTY_LFLAG_NOFLSH) == 0U) {
-			riscv32_tty.input_head = 0U;
-			riscv32_tty.input_tail = 0U;
-			riscv32_tty.input_count = 0U;
-			riscv32_tty.line_count = 0U;
-			riscv32_tty.eof_pending = 0U;
-			memset(riscv32_tty.input_eol, 0,
-			    sizeof(riscv32_tty.input_eol));
+			tty->input_head = 0U;
+			tty->input_tail = 0U;
+			tty->input_count = 0U;
+			tty->line_count = 0U;
+			tty->eof_pending = 0U;
+			memset(tty->input_eol, 0,
+			    sizeof(tty->input_eol));
 		}
-		riscv32_tty.input_sequence++;
-		riscv32_tty.stats.isig_chars++;
+		tty->input_sequence++;
+		tty->stats.isig_chars++;
 		*signal_out = signal;
-		*pgid_out = riscv32_tty.foreground_pgid;
-		*sid_out = riscv32_tty.session_id;
+		*pgid_out = tty->foreground_pgid;
+		*sid_out = tty->session_id;
 		return TRUE;
 	}
 	if ((lflag & RISCV32_TTY_LFLAG_ICANON) == 0U) {
-		if (!riscv32_tty_input_enqueue_locked(byte, FALSE)) {
+		if (!riscv32_tty_input_enqueue_locked(tty, byte, FALSE)) {
 			return FALSE;
 		}
 		if ((lflag & RISCV32_TTY_LFLAG_ECHO) != 0U) {
-			riscv32_tty_echo_enqueue_locked(byte);
+			riscv32_tty_echo_enqueue_locked(tty, byte);
 		}
-		riscv32_tty.input_sequence++;
+		tty->input_sequence++;
 		return TRUE;
 	}
 	if (byte == erase || byte == '\b') {
-		if (riscv32_tty.line_count != 0U) {
-			riscv32_tty.line_count--;
+		if (tty->line_count != 0U) {
+			tty->line_count--;
 			if ((lflag & RISCV32_TTY_LFLAG_ECHO) != 0U) {
 				if ((lflag & RISCV32_TTY_LFLAG_ECHOE) != 0U) {
-					riscv32_tty_echo_enqueue_locked('\b');
-					riscv32_tty_echo_enqueue_locked(' ');
-					riscv32_tty_echo_enqueue_locked('\b');
+					riscv32_tty_echo_enqueue_locked(tty, '\b');
+					riscv32_tty_echo_enqueue_locked(tty, ' ');
+					riscv32_tty_echo_enqueue_locked(tty, '\b');
 				} else {
-					riscv32_tty_echo_enqueue_locked(byte);
+					riscv32_tty_echo_enqueue_locked(tty, byte);
 				}
 			}
 		}
 		return FALSE;
 	}
 	if (byte == kill) {
-		while (riscv32_tty.line_count != 0U) {
-			riscv32_tty.line_count--;
+		while (tty->line_count != 0U) {
+			tty->line_count--;
 			if ((lflag & (RISCV32_TTY_LFLAG_ECHO |
 			    RISCV32_TTY_LFLAG_ECHOK)) ==
 			    (RISCV32_TTY_LFLAG_ECHO |
 			    RISCV32_TTY_LFLAG_ECHOK)) {
-				riscv32_tty_echo_enqueue_locked('\b');
-				riscv32_tty_echo_enqueue_locked(' ');
-				riscv32_tty_echo_enqueue_locked('\b');
+				riscv32_tty_echo_enqueue_locked(tty, '\b');
+				riscv32_tty_echo_enqueue_locked(tty, ' ');
+				riscv32_tty_echo_enqueue_locked(tty, '\b');
 			}
 		}
 		return FALSE;
 	}
 	if (byte == eof) {
-		return riscv32_tty_commit_line_locked(FALSE);
+		return riscv32_tty_commit_line_locked(tty, FALSE);
 	}
 	if (byte == '\n') {
 		if ((lflag & RISCV32_TTY_LFLAG_ECHO) != 0U) {
-			riscv32_tty_echo_enqueue_locked(byte);
+			riscv32_tty_echo_enqueue_locked(tty, byte);
 		}
-		return riscv32_tty_commit_line_locked(TRUE);
+		return riscv32_tty_commit_line_locked(tty, TRUE);
 	}
-	if (riscv32_tty.line_count == RISCV32_TTY_LINE_SIZE) {
-		riscv32_tty.stats.input_overruns++;
+	if (tty->line_count == RISCV32_TTY_LINE_SIZE) {
+		tty->stats.input_overruns++;
 		return FALSE;
 	}
-	riscv32_tty.line[riscv32_tty.line_count++] = byte;
+	tty->line[tty->line_count++] = byte;
 	if ((lflag & RISCV32_TTY_LFLAG_ECHO) != 0U) {
-		riscv32_tty_echo_enqueue_locked(byte);
+		riscv32_tty_echo_enqueue_locked(tty, byte);
 	}
 	return FALSE;
 }
 
-static uint32_t
-riscv32_tty_signal_foreground_group(uint32_t pgid, uint32_t sid,
-    uint32_t signal)
+uint32_t
+riscv32_tty_signal_group(uint32_t pgid, uint32_t sid, uint32_t signal)
 {
 	riscv32_linux_process_t *processes[RISCV32_LINUX_PROCESS_MAX];
 	uint32_t count;
@@ -411,6 +342,15 @@ riscv32_tty_signal_foreground_group(uint32_t pgid, uint32_t sid,
 		}
 		riscv32_linux_process_release(processes[i]);
 	}
+	return delivered;
+}
+
+static uint32_t
+riscv32_tty_signal_foreground_group(uint32_t pgid, uint32_t sid,
+    uint32_t signal)
+{
+	uint32_t delivered = riscv32_tty_signal_group(pgid, sid, signal);
+
 	(void)__sync_add_and_fetch(&riscv32_tty.stats.isig_deliveries,
 	    delivered);
 	if (riscv32_boot_arg_has("process-gate-13")) {
@@ -474,7 +414,7 @@ riscv32_tty_irq(void *target, void *refCon, void *nub, int source)
 				uint32_t received_pgid;
 				uint32_t received_sid;
 
-				wake_readers |= riscv32_tty_receive_locked(
+				wake_readers |= riscv32_tty_receive_locked(&riscv32_tty,
 				    riscv32_tty_uart_read(RISCV32_TTY_RBR),
 				    &received_signal, &received_pgid, &received_sid);
 				if (received_signal != 0U) {
@@ -515,13 +455,14 @@ riscv32_tty_init(void)
 	}
 	memset(&riscv32_tty, 0, sizeof(riscv32_tty));
 	simple_lock_init(&riscv32_tty_lock, 0);
+	riscv32_pty_init();
 	bootinfo = riscv32_bootinfo();
 	riscv32_tty.uart_base = bootinfo != (const riscv32_bootinfo_t *)0 &&
 	    bootinfo->uart_base != 0U ? bootinfo->uart_base :
 	    RISCV32_TTY_UART_DEFAULT;
 	riscv32_tty.uart_irq = bootinfo != (const riscv32_bootinfo_t *)0 ?
 	    bootinfo->uart_irq : 0U;
-	riscv32_tty_set_default_termios();
+	riscv32_tty_set_default_termios(&riscv32_tty);
 	if (riscv32_tty.uart_irq == 0U) {
 		panic("riscv32: UART IRQ missing from bootinfo");
 	}
@@ -546,22 +487,22 @@ riscv32_tty_init(void)
 	}
 }
 
-static uint32_t
-riscv32_tty_copy_ready_locked(uint32_t user_buffer, uint32_t count,
+uint32_t
+riscv32_tty_copy_ready_locked(riscv32_tty_state_t *tty, uint32_t user_buffer, uint32_t count,
     uint32_t *copied_out)
 {
 	uint8_t bytes[RISCV32_TTY_READ_CHUNK];
 	uint32_t copied = 0U;
 	uint32_t result;
-	uint32_t index = riscv32_tty.input_head;
-	boolean_t canonical = (riscv32_tty_get_u32(riscv32_tty.termios, 12U) &
+	uint32_t index = tty->input_head;
+	boolean_t canonical = (riscv32_tty_get_u32(tty->termios, 12U) &
 	    RISCV32_TTY_LFLAG_ICANON) != 0U;
 
 	while (copied < count && copied < sizeof(bytes) &&
-	    copied < riscv32_tty.input_count) {
-		boolean_t eol = riscv32_tty.input_eol[index] != 0U;
+	    copied < tty->input_count) {
+		boolean_t eol = tty->input_eol[index] != 0U;
 
-		bytes[copied++] = riscv32_tty.input[index];
+		bytes[copied++] = tty->input[index];
 		index = (index + 1U) % RISCV32_TTY_INPUT_SIZE;
 		if (canonical && eol) {
 			break;
@@ -576,10 +517,10 @@ riscv32_tty_copy_ready_locked(uint32_t user_buffer, uint32_t count,
 	}
 	result = copied;
 	while (copied != 0U) {
-		riscv32_tty.input_eol[riscv32_tty.input_head] = 0U;
-		riscv32_tty.input_head = (riscv32_tty.input_head + 1U) %
+		tty->input_eol[tty->input_head] = 0U;
+		tty->input_head = (tty->input_head + 1U) %
 		    RISCV32_TTY_INPUT_SIZE;
-		riscv32_tty.input_count--;
+		tty->input_count--;
 		copied--;
 	}
 	*copied_out = result;
@@ -637,8 +578,8 @@ riscv32_tty_read_user(riscv32_linux_process_t *process,
 		    (vmin == 0U ? (available != 0U || vtime == 0U || timed_out) :
 		    (available >= needed || (available != 0U && timed_out)));
 		if (ready) {
-			error = riscv32_tty_copy_ready_locked(user_buffer, count,
-			    copied_out);
+			error = riscv32_tty_copy_ready_locked(&riscv32_tty,
+			    user_buffer, count, copied_out);
 			riscv32_tty_unlock_irqrestore(interrupts_enabled);
 			if (timed_out) {
 				(void)__sync_add_and_fetch(

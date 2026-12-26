@@ -33,6 +33,7 @@
  * 2026-10-13: native counting semaphores and real clock_nanosleep waits.
  * 2026-10-14: opt-in bounded native allocator VM and preemption-safe VM serialization.
  * 2026-10-14: emit exec-argument and waitid-option gate records atomically across harts.
+ * 2026-12-26: opt-in PTY descriptors for the native Syllable terminal.
  */
 
 #line 1
@@ -52,6 +53,7 @@
 #include <machine/linux_signal.h>
 #include <machine/pmap.h>
 #include <machine/tty.h>
+#include "pty.h"
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 #include <kern/misc_protos.h>
@@ -293,6 +295,11 @@
 #define RISCV32_LINUX_FD_NULL	27U
 #define RISCV32_LINUX_FD_GRAPHICS 30U
 #define RISCV32_LINUX_FD_NATIVE_IPC 31U
+#define RISCV32_LINUX_FD_PTMX 32U
+#define RISCV32_LINUX_FD_PTS 33U
+#define RISCV32_LINUX_DEV_PTMX 0x0502U
+#define RISCV32_LINUX_DEV_PTS 0x8800U
+#define RISCV32_LINUX_O_NOCTTY 0400U
 #define RISCV32_LINUX_ENODEV 19U
 #define RISCV32_LINUX_FD_PROC_SELF_FDINFO 28U
 #define RISCV32_LINUX_FD_PROC_CARIBE_RESOURCES 29U
@@ -855,6 +862,13 @@ riscv32_linux_ofd_retain(uint32_t ofd_id)
 	return TRUE;
 }
 
+static boolean_t
+riscv32_linux_is_pty(uint32_t kind)
+{
+	return kind == RISCV32_LINUX_FD_PTMX || kind == RISCV32_LINUX_FD_PTS;
+}
+
+
 static void
 riscv32_linux_ofd_release(uint32_t ofd_id)
 {
@@ -884,6 +898,8 @@ riscv32_linux_ofd_release(uint32_t ofd_id)
 	ofd = &riscv32_linux_ofd_pool[slot];
 	simple_unlock(&riscv32_linux_ofd_pool_lock);
 
+	if (riscv32_linux_is_pty(ofd->kind))
+		riscv32_pty_close(ofd->kind == RISCV32_LINUX_FD_PTMX, (uint32_t)ofd->value);
 	riscv32_linux_pipe_release_fd(ofd);
 	riscv32_linux_zero(ofd, sizeof(*ofd));
 	__sync_synchronize();
@@ -1896,6 +1912,9 @@ riscv32_linux_fd_alloc_cloned_description(const riscv32_linux_fd_t *source,
 	destination->magic = magic;
 	destination->pool_id = pool_id;
 	destination->descriptor_flags = 0U;
+	if (riscv32_linux_is_pty(destination->kind))
+		riscv32_pty_ref(destination->kind == RISCV32_LINUX_FD_PTMX,
+		    (uint32_t)destination->value);
 	if (destination->kind == RISCV32_LINUX_FD_PIPE) {
 		riscv32_linux_pipe_ref_fd(destination);
 	}
@@ -1953,6 +1972,7 @@ riscv32_linux_fd_is_output(uint32_t fd)
 		return FALSE;
 	}
 	return (source.kind == RISCV32_LINUX_FD_CONSOLE ||
+	    riscv32_linux_is_pty(source.kind) ||
 	    source.kind == RISCV32_LINUX_FD_NULL ||
 	    source.kind == RISCV32_LINUX_FD_PIPE ||
 	    source.kind == RISCV32_LINUX_FD_EVENTFD) &&
@@ -2176,6 +2196,16 @@ riscv32_linux_streq(const char *a, const char *b)
 		}
 	}
 	return TRUE;
+}
+
+static uint32_t
+riscv32_linux_pty_path(const char *path)
+{
+	if (riscv32_linux_streq(path, "/dev/ptmx"))
+		return riscv32_boot_arg_has("native-pty") ? RISCV32_LINUX_FD_PTMX : 0U;
+	if (riscv32_linux_streq(path, "/dev/pts/0"))
+		return riscv32_boot_arg_has("native-pty") ? RISCV32_LINUX_FD_PTS : 0U;
+	return 0U;
 }
 
 static boolean_t
@@ -4531,6 +4561,7 @@ riscv32_linux_path_exists(const char *path)
 	    riscv32_linux_initrd_dir_exists(path) ||
 	    riscv32_linux_streq(path, "/dev/console") ||
 	    riscv32_linux_streq(path, "/dev/tty") ||
+	    riscv32_linux_pty_path(path) != 0U ||
 	    riscv32_linux_streq(path, "/dev/null") ||
 	    (riscv32_linux_fd_path_number(path, &fd) &&
 	    riscv32_linux_fd_ref(fd) != (riscv32_linux_fd_t *)0) ||
@@ -4695,6 +4726,11 @@ riscv32_linux_fd_link_target(uint32_t fd, char *target,
 		return FALSE;
 	}
 	switch (desc->kind) {
+	case RISCV32_LINUX_FD_PTMX:
+	case RISCV32_LINUX_FD_PTS:
+		riscv32_linux_copy_cstr(target, target_size,
+		    desc->kind == RISCV32_LINUX_FD_PTMX ? "/dev/ptmx" : "/dev/pts/0");
+		return TRUE;
 	case RISCV32_LINUX_FD_CONSOLE:
 		riscv32_linux_copy_cstr(target, target_size, "/dev/tty");
 		return TRUE;
@@ -4915,6 +4951,7 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 	uint32_t source_fd;
 	uint32_t fdinfo_fd;
 	uint32_t error;
+	uint32_t pty_kind;
 	uint32_t fd;
 
 	error = riscv32_linux_copyin_path(user_path, raw_path,
@@ -4941,6 +4978,40 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 			riscv32_linux_return_errno(state, error);
 			return TRUE;
 		}
+	}
+	pty_kind = riscv32_linux_pty_path(path);
+	if (riscv32_linux_streq(path, "/dev/tty") &&
+	    riscv32_boot_arg_has("native-pty") && riscv32_pty_controls(riscv32_linux_sid))
+		pty_kind = RISCV32_LINUX_FD_PTS;
+	if (pty_kind) {
+		uint32_t key = 0U, master_key = 0U, i;
+		riscv32_linux_fd_t *d;
+		if (accmode > RISCV32_LINUX_O_RDWR ||
+		    (flags & ~(RISCV32_LINUX_O_ACCMODE | RISCV32_LINUX_O_CLOEXEC |
+		    RISCV32_LINUX_O_NONBLOCK | RISCV32_LINUX_O_NOCTTY | 0x8000U))) {
+			riscv32_linux_return_errno(state, RISCV32_LINUX_EINVAL);
+			return TRUE;
+		}
+		for (i = 0; i < RISCV32_LINUX_FD_MAX; ++i) {
+			d = riscv32_linux_fd_ref(i);
+			if (d && d->kind == RISCV32_LINUX_FD_PTMX)
+				master_key = (uint32_t)d->value;
+		}
+		if (!riscv32_linux_fd_alloc(pty_kind, accmode, NULL, &fd)) {
+			riscv32_linux_return_errno(state, RISCV32_LINUX_EMFILE);
+			return TRUE;
+		}
+		error = riscv32_pty_open(pty_kind == RISCV32_LINUX_FD_PTMX,
+		    master_key, riscv32_linux_sid, &key);
+		if (error) {
+			(void)riscv32_linux_fd_close_number(fd);
+			riscv32_linux_return_errno(state, error);
+			return TRUE;
+		}
+		riscv32_linux_fd_ref(fd)->value = key;
+		riscv32_linux_fd_set_open_flags(fd, flags);
+		riscv32_linux_return_value(state, fd);
+		return TRUE;
 	}
 	if (riscv32_linux_streq(path, "/dev/caribe-graphics") ||
 	    riscv32_linux_streq(path, "/dev/caribe-ipc")) {
@@ -5373,6 +5444,15 @@ riscv32_linux_sys_read(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
 	}
+	if (riscv32_linux_is_pty(desc->kind)) {
+		error = desc->accmode == RISCV32_LINUX_O_WRONLY ? RISCV32_LINUX_EBADF :
+		    riscv32_pty_read(desc->kind == RISCV32_LINUX_FD_PTMX, user_buf,
+		    count > RISCV32_LINUX_READ_MAX ? RISCV32_LINUX_READ_MAX : count,
+		    (desc->status_flags & RISCV32_LINUX_O_NONBLOCK) != 0U, &copied);
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, copied);
+		return TRUE;
+	}
 	if (desc->kind == RISCV32_LINUX_FD_CONSOLE) {
 		limit = count;
 		if (limit > RISCV32_LINUX_READ_MAX) {
@@ -5538,6 +5618,12 @@ riscv32_linux_read_desc_to_user(riscv32_linux_fd_t *desc, uint32_t user_buf,
 	if (count == 0) {
 		return 0;
 	}
+	if (riscv32_linux_is_pty(desc->kind)) {
+		if (desc->accmode == RISCV32_LINUX_O_WRONLY) return RISCV32_LINUX_EBADF;
+		return riscv32_pty_read(desc->kind == RISCV32_LINUX_FD_PTMX,
+		    user_buf, count, (desc->status_flags & RISCV32_LINUX_O_NONBLOCK) != 0U,
+		    copied_out);
+	}
 	if (desc->kind == RISCV32_LINUX_FD_CONSOLE) {
 		return riscv32_tty_read_user(riscv32_linux_process_current(),
 		    user_buf, count,
@@ -5683,6 +5769,9 @@ riscv32_linux_sys_readv(riscv_saved_state_t *state)
 		if (len > RISCV32_LINUX_READ_MAX - total) {
 			len = RISCV32_LINUX_READ_MAX - total;
 		}
+		if (total && riscv32_linux_is_pty(desc->kind) &&
+		    !riscv32_pty_poll(desc->kind == RISCV32_LINUX_FD_PTMX,
+		    RISCV32_LINUX_POLLIN)) break;
 		error = riscv32_linux_read_desc_to_user(desc, iov[0], len,
 		    &copied);
 		if (error != 0) {
@@ -6875,6 +6964,14 @@ riscv32_linux_sys_write(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, sizeof(value_buf));
 		return TRUE;
 	}
+	if (desc && riscv32_linux_is_pty(desc->kind)) {
+		error = riscv32_pty_write(desc->kind == RISCV32_LINUX_FD_PTMX,
+		    user_buf, limit, (desc->status_flags & RISCV32_LINUX_O_NONBLOCK) != 0U,
+		    &copied);
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, copied);
+		return TRUE;
+	}
 	if (desc != (riscv32_linux_fd_t *)0 &&
 	    desc->kind == RISCV32_LINUX_FD_PIPE) {
 		if (!riscv32_linux_pipe_write_from_user(desc, user_buf, limit,
@@ -6937,7 +7034,7 @@ riscv32_linux_sys_writev(riscv_saved_state_t *state)
 	desc = riscv32_linux_fd_ref(fd);
 	total = 0;
 	if (desc != (riscv32_linux_fd_t *)0 &&
-	    desc->kind == RISCV32_LINUX_FD_PIPE) {
+	    (desc->kind == RISCV32_LINUX_FD_PIPE || riscv32_linux_is_pty(desc->kind))) {
 		for (i = 0; i < iovcnt && total < RISCV32_LINUX_WRITE_MAX; i++) {
 			if (riscv32_copyin(user_iov +
 			    i * RISCV32_LINUX_IOVEC_SIZE, iov,
@@ -6950,8 +7047,15 @@ riscv32_linux_sys_writev(riscv_saved_state_t *state)
 			if (len > RISCV32_LINUX_WRITE_MAX - total) {
 				len = RISCV32_LINUX_WRITE_MAX - total;
 			}
-			if (!riscv32_linux_pipe_write_from_user(desc, iov[0],
+			if (riscv32_linux_is_pty(desc->kind)) {
+				error = riscv32_pty_write(desc->kind == RISCV32_LINUX_FD_PTMX,
+				    iov[0], len, total != 0U ||
+				    (desc->status_flags & RISCV32_LINUX_O_NONBLOCK) != 0U, &copied);
+			} else if (riscv32_linux_pipe_write_from_user(desc, iov[0],
 			    len, &copied, &error)) {
+				error = 0U;
+			}
+			if (error) {
 				if (total != 0) {
 					break;
 				}
@@ -7038,6 +7142,13 @@ riscv32_linux_sys_ioctl(riscv_saved_state_t *state)
 
 	if (!riscv32_linux_fd_snapshot(fd, &source)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
+		return TRUE;
+	}
+	if (riscv32_linux_is_pty(source.kind)) {
+		uint32_t err = riscv32_pty_ioctl(source.kind == RISCV32_LINUX_FD_PTMX,
+		    request, arg, riscv32_linux_current_pid(), riscv32_linux_sid, riscv32_linux_pgid);
+		if (err) riscv32_linux_return_errno(state, err);
+		else riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
 	if (source.kind == RISCV32_LINUX_FD_GRAPHICS) {
@@ -7354,12 +7465,24 @@ riscv32_linux_copyout_file_statx(uint32_t user_statx,
 }
 
 static boolean_t
+riscv32_linux_pty_stat(uint32_t kind, uint32_t user, boolean_t extended)
+{
+	uint32_t dev = kind == RISCV32_LINUX_FD_PTMX ?
+	    RISCV32_LINUX_DEV_PTMX : RISCV32_LINUX_DEV_PTS;
+	uint32_t mode = RISCV32_LINUX_MODE_IFCHR | 0600U;
+	return extended ? riscv32_linux_copyout_statx(user, mode, dev, 0, dev) :
+	    riscv32_linux_copyout_stat64(user, mode, dev, 0);
+}
+
+static boolean_t
 riscv32_linux_copyout_fd_target_stat64(uint32_t user_stat,
     const riscv32_linux_fd_t *desc)
 {
 	const uint8_t *proc_data;
 	uint32_t proc_size;
 
+	if (riscv32_linux_is_pty(desc->kind))
+		return riscv32_linux_pty_stat(desc->kind, user_stat, FALSE);
 	if (desc->kind == RISCV32_LINUX_FD_CONSOLE) {
 		return riscv32_linux_copyout_console_stat64(user_stat);
 	}
@@ -7406,6 +7529,8 @@ riscv32_linux_copyout_fd_target_statx(uint32_t user_statx,
 	uint32_t proc_size;
 	uint32_t ino;
 
+	if (riscv32_linux_is_pty(desc->kind))
+		return riscv32_linux_pty_stat(desc->kind, user_statx, TRUE);
 	if (desc->kind == RISCV32_LINUX_FD_CONSOLE) {
 		return riscv32_linux_copyout_console_statx(user_statx);
 	}
@@ -7507,6 +7632,12 @@ riscv32_linux_sys_fstat64(riscv_saved_state_t *state)
 	desc = riscv32_linux_fd_ref(fd);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
+		return TRUE;
+	}
+	if (riscv32_linux_is_pty(desc->kind)) {
+		if (!riscv32_linux_pty_stat(desc->kind, user_stat, FALSE))
+			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+		else riscv32_linux_return_value(state, 0U);
 		return TRUE;
 	}
 	if (desc->kind == RISCV32_LINUX_FD_NULL) {
@@ -7657,6 +7788,12 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 			return TRUE;
 		}
+		if (riscv32_linux_is_pty(desc->kind)) {
+			if (!riscv32_linux_pty_stat(desc->kind, user_stat, FALSE))
+				riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+			else riscv32_linux_return_value(state, 0U);
+			return TRUE;
+		}
 		if (desc->kind == RISCV32_LINUX_FD_NULL) {
 			if (!riscv32_linux_copyout_null_stat64(user_stat)) {
 				riscv32_linux_return_errno(state,
@@ -7786,6 +7923,12 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
+	if (riscv32_linux_is_pty(riscv32_linux_pty_path(path))) {
+		if (!riscv32_linux_pty_stat(riscv32_linux_pty_path(path), user_stat, FALSE))
+			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+		else riscv32_linux_return_value(state, 0U);
+		return TRUE;
+	}
 	if (riscv32_linux_streq(path, "/dev/tty")) {
 		if (!riscv32_linux_copyout_tty_stat64(user_stat)) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
@@ -7887,6 +8030,12 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 		desc = riscv32_linux_fd_ref(dirfd);
 		if (desc == (riscv32_linux_fd_t *)0) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
+			return TRUE;
+		}
+		if (riscv32_linux_is_pty(desc->kind)) {
+			if (!riscv32_linux_pty_stat(desc->kind, user_statx, TRUE))
+				riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+			else riscv32_linux_return_value(state, 0U);
 			return TRUE;
 		}
 		if (desc->kind == RISCV32_LINUX_FD_NULL) {
@@ -8027,6 +8176,12 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 			return TRUE;
 		}
 		riscv32_linux_return_value(state, 0);
+		return TRUE;
+	}
+	if (riscv32_linux_is_pty(riscv32_linux_pty_path(path))) {
+		if (!riscv32_linux_pty_stat(riscv32_linux_pty_path(path), user_statx, TRUE))
+			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
+		else riscv32_linux_return_value(state, 0U);
 		return TRUE;
 	}
 	if (riscv32_linux_streq(path, "/dev/tty")) {
@@ -8431,7 +8586,8 @@ static uint32_t
 riscv32_linux_pselect_scan(uint32_t nfds, const uint8_t *read_set,
     const uint8_t *write_set, const uint8_t *except_set,
     uint8_t *ready_read, uint8_t *ready_write, uint8_t *ready_except,
-    uint32_t *ready_out, boolean_t *wait_console_out)
+    uint32_t *ready_out, boolean_t *wait_console_out, boolean_t *wait_pty_out,
+    boolean_t *other_out)
 {
 	riscv32_linux_fd_t *desc;
 	uint32_t revents;
@@ -8447,6 +8603,7 @@ riscv32_linux_pselect_scan(uint32_t nfds, const uint8_t *read_set,
 	riscv32_linux_zero(ready_except, RISCV32_LINUX_SELECT_FDSET_BYTES);
 	*ready_out = 0U;
 	*wait_console_out = FALSE;
+	*wait_pty_out = *other_out = FALSE;
 	for (fd = 0U; fd < nfds; fd++) {
 		read_requested = riscv32_linux_fdset_isset(read_set, fd);
 		write_requested = riscv32_linux_fdset_isset(write_set, fd);
@@ -8458,6 +8615,8 @@ riscv32_linux_pselect_scan(uint32_t nfds, const uint8_t *read_set,
 		if (desc == (riscv32_linux_fd_t *)0) {
 			return RISCV32_LINUX_EBADF;
 		}
+		if (riscv32_linux_is_pty(desc->kind)) *wait_pty_out = TRUE;
+		else *other_out = TRUE;
 		events = (read_requested ? RISCV32_LINUX_POLLIN : 0U) |
 		    (write_requested ? RISCV32_LINUX_POLLOUT : 0U);
 		revents = riscv32_linux_poll_revents(fd, events);
@@ -8522,6 +8681,22 @@ riscv32_linux_pselect_wait_signal(riscv32_linux_process_t *process,
 	}
 }
 
+/* Unlike a PTY-only waiter, a mixed set also has events on unrelated
+ * channels. Bound the rescan interval without spinning in the syscall. */
+static uint32_t
+riscv32_linux_wait_pty(riscv32_linux_process_t *process, uint32_t sequence,
+    boolean_t other, boolean_t timed, uint64_t deadline)
+{
+	uint64_t interval, limit;
+	if (other) {
+		nanoseconds_to_absolutetime(10000000ULL, &interval);
+		clock_absolutetime_interval_to_deadline(interval, &limit);
+		if (!timed || limit < deadline) deadline = limit;
+		timed = TRUE;
+	}
+	return riscv32_pty_wait(process, sequence, timed, deadline);
+}
+
 static boolean_t
 riscv32_linux_sys_pselect6(riscv_saved_state_t *state, boolean_t time64)
 {
@@ -8549,6 +8724,8 @@ riscv32_linux_sys_pselect6(riscv_saved_state_t *state, boolean_t time64)
 	boolean_t has_deadline = FALSE;
 	boolean_t mask_installed = FALSE;
 	boolean_t wait_console;
+	boolean_t wait_pty, other;
+	uint32_t pty_sequence;
 	boolean_t timed_out;
 	boolean_t gate11 = riscv32_boot_arg_has("process-gate-11");
 	static volatile uint32_t gate11_blocks;
@@ -8593,9 +8770,10 @@ riscv32_linux_sys_pselect6(riscv_saved_state_t *state, boolean_t time64)
 	}
 
 	for (;;) {
+		pty_sequence = riscv32_pty_sequence();
 		error = riscv32_linux_pselect_scan(nfds, read_set, write_set,
 		    except_set, ready_read, ready_write, ready_except, &ready,
-		    &wait_console);
+		    &wait_console, &wait_pty, &other);
 		if (error != 0U) {
 			break;
 		}
@@ -8616,6 +8794,12 @@ riscv32_linux_sys_pselect6(riscv_saved_state_t *state, boolean_t time64)
 			    ready_except, set_bytes);
 			result = 0U;
 			break;
+		}
+		if (wait_pty) {
+			error = riscv32_linux_wait_pty(process, pty_sequence, other,
+			    has_deadline, deadline);
+			if (error) break;
+			continue;
 		}
 		if (wait_console) {
 			if (gate11 && __sync_add_and_fetch(&gate11_blocks, 1U) ==
@@ -8678,6 +8862,11 @@ riscv32_linux_poll_revents(uint32_t fd, uint32_t events)
 	desc = riscv32_linux_fd_ref(fd);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		return RISCV32_LINUX_POLLNVAL;
+	}
+	if (riscv32_linux_is_pty(desc->kind)) {
+		if (!riscv32_linux_fd_mode_readable(desc)) events &= ~RISCV32_LINUX_POLLIN;
+		if (!riscv32_linux_fd_mode_writable(desc)) events &= ~RISCV32_LINUX_POLLOUT;
+		return riscv32_pty_poll(desc->kind == RISCV32_LINUX_FD_PTMX, events);
 	}
 	if (desc->kind == RISCV32_LINUX_FD_PIPE) {
 		pipe = riscv32_linux_pipe_get((uint32_t)desc->value);
@@ -8745,6 +8934,10 @@ riscv32_linux_sys_ppoll(riscv_saved_state_t *state, boolean_t time64)
 	uint32_t revents;
 	uint32_t ready;
 	uint32_t i;
+	uint32_t sequence, error;
+	uint64_t ns, interval, deadline = 0U;
+	boolean_t has_pty, other, timed = user_timeout != 0U;
+	riscv32_linux_fd_t *desc;
 
 	if (nfds > RISCV32_LINUX_POLLFD_MAX) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EINVAL);
@@ -8755,6 +8948,9 @@ riscv32_linux_sys_ppoll(riscv_saved_state_t *state, boolean_t time64)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 		return TRUE;
 	}
+retry_pty:
+	has_pty = other = FALSE;
+	sequence = riscv32_pty_sequence();
 	ready = 0;
 	for (i = 0; i < nfds; i++) {
 		if (riscv32_copyin(user_fds +
@@ -8766,6 +8962,11 @@ riscv32_linux_sys_ppoll(riscv_saved_state_t *state, boolean_t time64)
 		fd = riscv32_linux_get_u32le(pollfd, 0);
 		events = riscv32_linux_get_u16le(pollfd, 4);
 		revents = riscv32_linux_poll_revents(fd, events);
+		if ((fd & 0x80000000U) == 0U) {
+			desc = riscv32_linux_fd_ref(fd);
+			if (desc && riscv32_linux_is_pty(desc->kind)) has_pty = TRUE;
+			else other = TRUE;
+		}
 		riscv32_linux_zero(revents_buf, sizeof(revents_buf));
 		riscv32_linux_put_u16le(revents_buf, 0, revents);
 		if (revents != 0) {
@@ -8777,6 +8978,22 @@ riscv32_linux_sys_ppoll(riscv_saved_state_t *state, boolean_t time64)
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 			return TRUE;
 		}
+	}
+	if (!ready && has_pty && timed && !deadline) {
+		error = riscv32_linux_copyin_timespec_duration(user_timeout, time64, &ns);
+		if (error) {
+			riscv32_linux_return_errno(state, error);
+			return TRUE;
+		}
+		nanoseconds_to_absolutetime(ns, &interval);
+		clock_absolutetime_interval_to_deadline(interval, &deadline);
+	}
+	if (!ready && has_pty && (!timed || mach_absolute_time() < deadline)) {
+		error = riscv32_linux_wait_pty(riscv32_linux_process_current(),
+		    sequence, other, timed, deadline);
+		if (!error) goto retry_pty;
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
 	}
 	riscv32_linux_return_value(state, ready);
 	return TRUE;

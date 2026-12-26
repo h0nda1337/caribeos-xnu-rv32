@@ -66,3 +66,22 @@ It does not grant the caller control of another client's workers. Creating
 a worker with its controller's TLS pointer remains forbidden. The matching
 runtime tests exercise that rejection, policy changes during suspension,
 concurrent allocator activity, deferred cancellation and owner teardown.
+
+## Controller PTY
+
+The separate `native-pty` opt-in exposes one locked `/dev/ptmx` pair to
+process controllers. It does not make Linux FD calls available on raw
+Window workers. A controller can open the master, unlock it, open
+`/dev/pts/0` and fork **before** starting workers. The child starts its
+own session, attaches the slave with TIOCSCTTY and execs its shell. The
+serial console stays independent. Master ownership or membership in the
+controlling session is required to reopen an unlocked slave.
+
+OFD lifetime controls hangup; dup/fork do not create additional endpoints.
+The UART and slave share the line discipline functions, not buffers,
+termios, foreground group or locks. The pair uses a sequence and an XNU
+wait channel, with deadline-based raw reads and pselect/ppoll. Mixed
+descriptor sets recheck non-PTY sources at bounded intervals. This is
+not a devpts filesystem, a multiplexer for many terminals, or a complete
+job-control implementation. Run the matching runtime's `pty-check` mode
+against a rebuilt self-image kernel.
