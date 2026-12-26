@@ -34,6 +34,7 @@
  * 2026-10-14: opt-in bounded native allocator VM and preemption-safe VM serialization.
  * 2026-10-14: emit exec-argument and waitid-option gate records atomically across harts.
  * 2026-12-26: opt-in PTY descriptors for the native Syllable terminal.
+ * 2026-12-26: report live VM counts, match console fd identity and resolve dot components.
  */
 
 #line 1
@@ -299,6 +300,7 @@
 #define RISCV32_LINUX_FD_PTS 33U
 #define RISCV32_LINUX_DEV_PTMX 0x0502U
 #define RISCV32_LINUX_DEV_PTS 0x8800U
+#define RISCV32_LINUX_INO_DEV_PTS 0x0500U
 #define RISCV32_LINUX_O_NOCTTY 0400U
 #define RISCV32_LINUX_ENODEV 19U
 #define RISCV32_LINUX_FD_PROC_SELF_FDINFO 28U
@@ -387,6 +389,7 @@
 #define RISCV32_LINUX_DIR_DEV_FD	10U
 #define RISCV32_LINUX_DIR_PROC_SELF_FD	11U
 #define RISCV32_LINUX_DIR_PROC_SELF_FDINFO 12U
+#define RISCV32_LINUX_DIR_DEV_PTS 13U
 #define RISCV32_LINUX_DT_CHR	2U
 #define RISCV32_LINUX_DT_DIR	4U
 #define RISCV32_LINUX_DT_REG	8U
@@ -654,7 +657,7 @@ static boolean_t riscv32_linux_proc_data_for_kind(uint32_t kind,
 static void riscv32_linux_copy_cstr(char *dst, uint32_t dst_size,
     const char *src);
 static uint32_t riscv32_linux_boot_total_ram_bytes(void);
-static uint32_t riscv32_linux_boot_usable_ram_bytes(void);
+static uint32_t riscv32_linux_free_ram_bytes(void);
 static int riscv32_linux_mmap_page_index(uint32_t vaddr);
 
 extern uint32_t riscv32_iokit_stage0_flags(void);
@@ -1768,6 +1771,10 @@ riscv32_linux_fd_alloc_dir(uint32_t dir_kind, uint32_t accmode,
 		riscv32_linux_copy_cstr(desc->dir_path, sizeof(desc->dir_path),
 		    "/dev/fd");
 		break;
+	case RISCV32_LINUX_DIR_DEV_PTS:
+		riscv32_linux_copy_cstr(desc->dir_path, sizeof(desc->dir_path),
+		    "/dev/pts");
+		break;
 	case RISCV32_LINUX_DIR_ETC:
 		riscv32_linux_copy_cstr(desc->dir_path, sizeof(desc->dir_path),
 		    "/etc");
@@ -2168,19 +2175,17 @@ riscv32_linux_copyout_sysinfo(uint32_t user_info)
 	uint64_t secs;
 	uint64_t nsecs;
 	uint32_t total_ram = riscv32_linux_boot_total_ram_bytes();
-	uint32_t free_ram = riscv32_linux_boot_usable_ram_bytes();
+	uint32_t free_ram = riscv32_linux_free_ram_bytes();
+	riscv32_linux_process_stats_t stats;
 
-	if (free_ram > total_ram) {
-		free_ram = total_ram / 2U;
-	}
-
+	riscv32_linux_process_get_stats(&stats);
 	riscv32_linux_time_now(&secs, &nsecs);
 	(void)nsecs;
 	riscv32_linux_zero(info, sizeof(info));
 	riscv32_linux_put_u32le(info, 0, (uint32_t)secs);
 	riscv32_linux_put_u32le(info, 16, total_ram);
 	riscv32_linux_put_u32le(info, 20, free_ram);
-	riscv32_linux_put_u16le(info, 40, 1);
+	riscv32_linux_put_u16le(info, 40, (uint16_t)stats.live_processes);
 	riscv32_linux_put_u32le(info, 52, 1);
 	return riscv32_copyout(info, user_info, sizeof(info)) == 0;
 }
@@ -2359,17 +2364,13 @@ riscv32_linux_boot_total_ram_bytes(void)
 }
 
 static uint32_t
-riscv32_linux_boot_usable_ram_bytes(void)
+riscv32_linux_free_ram_bytes(void)
 {
-	const riscv32_bootinfo_t *bootinfo = riscv32_bootinfo();
-	uint64_t usable = (uint64_t)riscv32_linux_boot_total_ram_bytes() / 2U;
+	/* Same page inventory as /proc/caribe/resources, not boot-time ranges. */
+	uint64_t free_bytes = (uint64_t)vm_page_free_count * RISCV32_LINUX_MMAP_PAGE_SIZE;
+	uint32_t total = riscv32_linux_boot_total_ram_bytes();
 
-	if (bootinfo != (const riscv32_bootinfo_t *)0 &&
-	    bootinfo->memory_usable_pages != 0) {
-		usable = (uint64_t)bootinfo->memory_usable_pages *
-		    RISCV32_LINUX_MMAP_PAGE_SIZE;
-	}
-	return riscv32_linux_u64_to_u32_cap(usable);
+	return free_bytes > total ? total : (uint32_t)free_bytes;
 }
 
 static const char *
@@ -2504,20 +2505,14 @@ riscv32_linux_proc_cpuinfo_text(void)
 static const char *
 riscv32_linux_proc_meminfo_text(void)
 {
-	const riscv32_bootinfo_t *bootinfo = riscv32_bootinfo();
 	char *cursor = riscv32_linux_proc_meminfo;
 	uint32_t remaining = sizeof(riscv32_linux_proc_meminfo);
-	uint32_t total_kb = RISCV32_LINUX_BOOT_RAM_SIZE / 1024U;
-	uint32_t free_kb;
+	uint32_t total_kb = riscv32_linux_boot_total_ram_bytes() / 1024U;
+	/* No reclaimable page cache on this read-only profile. */
+	uint32_t free_kb = riscv32_linux_free_ram_bytes() / 1024U;
 
 	riscv32_linux_zero(riscv32_linux_proc_meminfo,
 	    sizeof(riscv32_linux_proc_meminfo));
-	if (bootinfo != (const riscv32_bootinfo_t *)0 &&
-	    bootinfo->mem_size != 0U) {
-		total_kb = bootinfo->mem_size / 1024U;
-	}
-	free_kb = total_kb / 2U;
-
 	riscv32_linux_text_append_cstr(&cursor, &remaining, "MemTotal:        ");
 	riscv32_linux_text_append_dec(&cursor, &remaining, total_kb);
 	riscv32_linux_text_append_cstr(&cursor, &remaining, " kB\n");
@@ -4476,6 +4471,7 @@ riscv32_linux_path_is_synthetic_dir(const char *path)
 	    riscv32_linux_streq(path, "/bin") ||
 	    riscv32_linux_streq(path, "/dev") ||
 	    riscv32_linux_streq(path, "/dev/fd") ||
+	    (riscv32_linux_streq(path, "/dev/pts") && riscv32_boot_arg_has("native-pty")) ||
 	    riscv32_linux_streq(path, "/etc") ||
 	    riscv32_linux_streq(path, "/caribe") ||
 	    riscv32_linux_streq(path, "/proc") ||
@@ -4493,6 +4489,9 @@ riscv32_linux_synthetic_dir_kind(const char *path)
 	}
 	if (riscv32_linux_streq(path, "/dev/fd")) {
 		return RISCV32_LINUX_DIR_DEV_FD;
+	}
+	if (riscv32_linux_streq(path, "/dev/pts")) {
+		return RISCV32_LINUX_DIR_DEV_PTS;
 	}
 	if (riscv32_linux_streq(path, "/bin")) {
 		return RISCV32_LINUX_DIR_BIN;
@@ -4539,6 +4538,8 @@ riscv32_linux_synthetic_dir_ino(uint32_t dir_kind)
 		return 23;
 	case RISCV32_LINUX_DIR_DEV_FD:
 		return 37;
+	case RISCV32_LINUX_DIR_DEV_PTS:
+		return RISCV32_LINUX_INO_DEV_PTS;
 	case RISCV32_LINUX_DIR_ETC:
 		return 14;
 	case RISCV32_LINUX_DIR_CARIBE:
@@ -4742,7 +4743,7 @@ riscv32_linux_fd_link_target(uint32_t fd, char *target,
 		    desc->kind == RISCV32_LINUX_FD_PTMX ? "/dev/ptmx" : "/dev/pts/0");
 		return TRUE;
 	case RISCV32_LINUX_FD_CONSOLE:
-		riscv32_linux_copy_cstr(target, target_size, "/dev/tty");
+		riscv32_linux_copy_cstr(target, target_size, "/dev/console");
 		return TRUE;
 	case RISCV32_LINUX_FD_NULL:
 		riscv32_linux_copy_cstr(target, target_size, "/dev/null");
@@ -4797,80 +4798,71 @@ riscv32_linux_fd_link_target(uint32_t fd, char *target,
 	return FALSE;
 }
 
-static void
-riscv32_linux_resolve_path(const char *path, char *out, uint32_t out_size)
-{
-	if (out_size == 0) {
-		return;
-	}
-	if (path == (const char *)0 || path[0] == '\0') {
-		out[0] = '\0';
-		return;
-	}
-	if (path[0] == '/') {
-		riscv32_linux_copy_cstr(out, out_size, path);
-		return;
-	}
-	if (riscv32_linux_streq(path, ".")) {
-		riscv32_linux_copy_cstr(out, out_size, riscv32_linux_cwd);
-		return;
-	}
-	if (riscv32_linux_streq(riscv32_linux_cwd, "/")) {
-		uint32_t i = 0;
-
-		out[i++] = '/';
-		while (i + 1U < out_size && *path != '\0') {
-			out[i++] = *path++;
-		}
-		out[i] = '\0';
-		return;
-	}
-	riscv32_linux_copy_cstr(out, out_size, riscv32_linux_cwd);
-	{
-		uint32_t len = riscv32_linux_strlen(out);
-
-		if (len + 1U < out_size) {
-			out[len++] = '/';
-			out[len] = '\0';
-		}
-		while (len + 1U < out_size && *path != '\0') {
-			out[len++] = *path++;
-		}
-		out[len] = '\0';
-	}
-}
-
-static void
+static uint32_t
 riscv32_linux_resolve_path_at(uint32_t dirfd, const char *path, char *out,
     uint32_t out_size)
 {
-	riscv32_linux_fd_t *desc;
-	uint32_t base_len;
+	const char *base = "/";
+	uint32_t used;
+	boolean_t known_dir = TRUE;
 
-	if (out_size == 0) {
-		return;
+	if (path == (const char *)0 || !path[0]) {
+		return RISCV32_LINUX_ENOENT;
 	}
-	if (path == (const char *)0 || path[0] == '\0' ||
-	    path[0] == '/' || dirfd == RISCV32_LINUX_AT_FDCWD) {
-		riscv32_linux_resolve_path(path, out, out_size);
-		return;
-	}
-	desc = riscv32_linux_fd_ref(dirfd);
-	if (desc == (riscv32_linux_fd_t *)0 ||
-	    desc->kind != RISCV32_LINUX_FD_DIR) {
-		riscv32_linux_resolve_path(path, out, out_size);
-		return;
-	}
-	riscv32_linux_copy_cstr(out, out_size, desc->dir_path);
-	base_len = riscv32_linux_strlen(out);
-	if (base_len == 0 || out[base_len - 1U] != '/') {
-		if (base_len + 1U >= out_size) {
-			return;
+	if (path[0] != '/') {
+		if (dirfd == RISCV32_LINUX_AT_FDCWD) {
+			base = riscv32_linux_cwd;
+		} else {
+			riscv32_linux_fd_t *desc = riscv32_linux_fd_ref(dirfd);
+			if (!desc) return RISCV32_LINUX_EBADF;
+			if (desc->kind != RISCV32_LINUX_FD_DIR) return RISCV32_LINUX_ENOTDIR;
+			base = desc->dir_path;
 		}
-		out[base_len++] = '/';
-		out[base_len] = '\0';
 	}
-	riscv32_linux_copy_cstr(out + base_len, out_size - base_len, path);
+	used = riscv32_linux_strlen(base);
+	if (used >= out_size) return RISCV32_LINUX_ENAMETOOLONG;
+	if (!used || base[0] != '/') return RISCV32_LINUX_ENOENT;
+	riscv32_linux_copy_cstr(out, out_size, base);
+
+	/* The initrd has implicit directories and no traversable symlinks.
+	 * Check a prefix before consuming '.' or '..': missing/../bin must
+	 * not silently turn into an existing path. A final slash also requires
+	 * a directory. Avoid an initrd walk per component on ordinary paths. */
+	for (;;) {
+		const char *part;
+		uint32_t size;
+		boolean_t dot, parent;
+
+		while (*path == '/') ++path;
+		part = path;
+		while (*path && *path != '/') ++path;
+		size = (uint32_t)(path - part);
+		dot = size == 1U && part[0] == '.';
+		parent = size == 2U && part[0] == '.' && part[1] == '.';
+		if (!known_dir && (dot || parent || !size)) {
+			if (!riscv32_linux_path_is_dir_existing(out)) {
+				return riscv32_linux_path_exists(out) ?
+				    RISCV32_LINUX_ENOTDIR : RISCV32_LINUX_ENOENT;
+			}
+			known_dir = TRUE;
+		}
+		if (!size) break;
+		if (parent) {
+			while (used > 1U && out[used - 1U] != '/') --used;
+			if (used > 1U) --used;
+			out[used] = '\0';
+		} else if (!dot) {
+			if (size + (used > 1U) >= out_size - used) {
+				return RISCV32_LINUX_ENAMETOOLONG;
+			}
+			if (used > 1U) out[used++] = '/';
+			while (size--) out[used++] = *part++;
+			out[used] = '\0';
+			known_dir = FALSE;
+		}
+		if (!*path) break;
+	}
+	return 0;
 }
 
 static boolean_t
@@ -4970,7 +4962,11 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 
 	if (riscv32_linux_streq(path, "/proc/self/exe")) {
 		if ((flags & RISCV32_LINUX_O_NOFOLLOW) != 0) {
@@ -5191,7 +5187,11 @@ riscv32_linux_sys_faccessat(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	if (!riscv32_linux_path_exists(path)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 		return TRUE;
@@ -5220,7 +5220,11 @@ riscv32_linux_sys_readlinkat(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	if (buf_size == 0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EINVAL);
 		return TRUE;
@@ -5400,7 +5404,12 @@ riscv32_linux_sys_chdir(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path(raw, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(RISCV32_LINUX_AT_FDCWD, raw, path,
+	    sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	if (!riscv32_linux_path_exists(path)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 		return TRUE;
@@ -6544,6 +6553,14 @@ riscv32_linux_dir_entry(uint32_t dir_kind, uint32_t index,
 			return FALSE;
 		}
 	}
+	if (dir_kind == RISCV32_LINUX_DIR_DEV_PTS) {
+		if (index > 2U || !riscv32_boot_arg_has("native-pty")) return FALSE;
+		*name = index == 0U ? "." : index == 1U ? ".." : "0";
+		*ino = index == 0U ? RISCV32_LINUX_INO_DEV_PTS :
+		    index == 1U ? 4U : RISCV32_LINUX_DEV_PTS;
+		*type = index == 2U ? RISCV32_LINUX_DT_CHR : RISCV32_LINUX_DT_DIR;
+		return TRUE;
+	}
 	if (dir_kind == RISCV32_LINUX_DIR_DEV) {
 		switch (index) {
 		case 0:
@@ -6574,6 +6591,18 @@ riscv32_linux_dir_entry(uint32_t dir_kind, uint32_t index,
 		case 5:
 			*name = "fd";
 			*ino = 37;
+			*type = RISCV32_LINUX_DT_DIR;
+			return TRUE;
+		case 6:
+			if (!riscv32_boot_arg_has("native-pty")) return FALSE;
+			*name = "ptmx";
+			*ino = RISCV32_LINUX_DEV_PTMX;
+			*type = RISCV32_LINUX_DT_CHR;
+			return TRUE;
+		case 7:
+			if (!riscv32_boot_arg_has("native-pty")) return FALSE;
+			*name = "pts";
+			*ino = RISCV32_LINUX_INO_DEV_PTS;
 			*type = RISCV32_LINUX_DT_DIR;
 			return TRUE;
 		default:
@@ -7879,7 +7908,11 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	if (riscv32_linux_fdinfo_path_number(path, &fdinfo_fd)) {
 		if (!riscv32_linux_proc_self_fdinfo_data(fdinfo_fd,
 		    &proc_data, &proc_size)) {
@@ -8131,7 +8164,11 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	if (riscv32_linux_fdinfo_path_number(path, &fdinfo_fd)) {
 		if (!riscv32_linux_proc_self_fdinfo_data(fdinfo_fd,
 		    &proc_data, &proc_size)) {
@@ -11601,8 +11638,9 @@ riscv32_linux_execve_resolved(riscv_saved_state_t *state, const char *path,
 	}
 	if (riscv32_linux_parse_shebang(&file, interp, sizeof(interp),
 	    interp_arg, sizeof(interp_arg))) {
-		riscv32_linux_resolve_path(interp, interp_path,
+		error = riscv32_linux_resolve_path_at(RISCV32_LINUX_AT_FDCWD, interp, interp_path,
 		    sizeof(interp_path));
+		if (error) return error;
 		if (!riscv32_linux_initrd_lookup(interp_path, &file)) {
 			return RISCV32_LINUX_ENOENT;
 		}
@@ -11654,7 +11692,12 @@ riscv32_linux_sys_execve(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
-	riscv32_linux_resolve_path(raw_path, path, sizeof(path));
+	error = riscv32_linux_resolve_path_at(RISCV32_LINUX_AT_FDCWD, raw_path, path,
+	    sizeof(path));
+	if (error != 0) {
+		riscv32_linux_return_errno(state, error);
+		return TRUE;
+	}
 	error = riscv32_linux_execve_resolved(state, path, user_argv,
 	    user_envp, &loaded);
 	if (error != 0) {
@@ -11703,8 +11746,11 @@ riscv32_linux_sys_execveat(riscv_saved_state_t *state)
 		riscv32_early_puts(path);
 		riscv32_early_puts("\n");
 	} else {
-		riscv32_linux_resolve_path_at(dirfd, raw_path, path,
-		    sizeof(path));
+		error = riscv32_linux_resolve_path_at(dirfd, raw_path, path, sizeof(path));
+		if (error != 0) {
+			riscv32_linux_return_errno(state, error);
+			return TRUE;
+		}
 	}
 	error = riscv32_linux_execve_resolved(state, path, user_argv,
 	    user_envp, &loaded);

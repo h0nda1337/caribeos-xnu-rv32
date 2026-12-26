@@ -27,6 +27,7 @@
  *
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-26: native pseudoterminal for Syllable.
+ * Modified 2026-12-26: keep canonical typeahead across termios changes.
  */
 #include <kern/clock.h>
 #include <kern/debug.h>
@@ -442,12 +443,7 @@ riscv32_pty_ioctl(boolean_t master, uint32_t request, uint32_t arg,
 	case PTY_TCSETS:
 	case PTY_TCSETSW:
 	case PTY_TCSETSF:
-		memcpy(t->termios, buf, sizeof(t->termios));
-		if (request == PTY_TCSETSF) {
-			t->input_head = t->input_tail = t->input_count = 0U;
-			t->line_count = t->eof_pending = 0U;
-			memset(t->input_eol, 0, sizeof(t->input_eol));
-		}
+		riscv32_tty_apply_termios_locked(t, buf, request == PTY_TCSETSF);
 		changed = TRUE;
 		break;
 	case PTY_TIOCGWINSZ:

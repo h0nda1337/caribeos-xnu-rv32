@@ -29,6 +29,7 @@
  * This file was created as part of the experimental CaribeOS RV32IMACSU
  * port of Apple XNU 2050.48.11 on 2026-07-14.
  * 2026-12-26: share locked line discipline with the native PTY, keeping UART state local.
+ * 2026-12-26: preserve typeahead when interactive shells toggle ICANON.
  */
 
 #line 1
@@ -179,6 +180,38 @@ riscv32_tty_input_enqueue_locked(riscv32_tty_state_t *tty, uint8_t byte, boolean
 	return TRUE;
 }
 
+void
+riscv32_tty_apply_termios_locked(riscv32_tty_state_t *tty,
+    const uint8_t termios[RISCV32_TTY_TERMIOS_SIZE], boolean_t flush_input)
+{
+	uint32_t old = riscv32_tty_get_u32(tty->termios, 12U);
+	uint32_t next = riscv32_tty_get_u32(termios, 12U);
+	uint32_t i;
+
+	memcpy(tty->termios, termios, sizeof(tty->termios));
+	if (flush_input) {
+		tty->input_head = tty->input_tail = tty->input_count = 0U;
+		tty->line_count = tty->eof_pending = 0U;
+		memset(tty->input_eol, 0, sizeof(tty->input_eol));
+	} else if ((old ^ next) & RISCV32_TTY_LFLAG_ICANON) {
+		if (old & RISCV32_TTY_LFLAG_ICANON) {
+			/* The editor may have typed ahead while a child owned the
+			 * terminal. Publish those bytes after older input, once,
+			 * without adding a newline or echoing them a second time. */
+			for (i = 0U; i < tty->line_count; ++i)
+				(void)riscv32_tty_input_enqueue_locked(tty, tty->line[i], FALSE);
+			tty->line_count = tty->eof_pending = 0U;
+		} else if (tty->input_count) {
+			/* A raw prefix is readable immediately, not part of the
+			 * next canonical record. No extra byte is consumed. */
+			i = (tty->input_tail + RISCV32_TTY_INPUT_SIZE - 1U) %
+			    RISCV32_TTY_INPUT_SIZE;
+			tty->input_eol[i] = 1U;
+		}
+	}
+	tty->input_sequence++;
+}
+
 static boolean_t
 riscv32_tty_commit_line_locked(riscv32_tty_state_t *tty, boolean_t append_newline)
 {
@@ -314,7 +347,9 @@ riscv32_tty_receive_locked(riscv32_tty_state_t *tty, uint8_t byte, uint32_t *sig
 		}
 		return riscv32_tty_commit_line_locked(tty, TRUE);
 	}
-	if (tty->line_count == RISCV32_TTY_LINE_SIZE) {
+	/* Reserve input-ring space even for a partial canonical line. */
+	if (tty->line_count == RISCV32_TTY_LINE_SIZE ||
+	    tty->line_count + 1U > RISCV32_TTY_INPUT_SIZE - tty->input_count) {
 		tty->stats.input_overruns++;
 		return FALSE;
 	}
@@ -736,21 +771,9 @@ riscv32_tty_set_termios(
 	boolean_t interrupts_enabled;
 
 	interrupts_enabled = riscv32_tty_lock_irqsave();
-	memcpy(riscv32_tty.termios, termios, sizeof(riscv32_tty.termios));
-	if (flush_input) {
-		riscv32_tty.input_head = 0U;
-		riscv32_tty.input_tail = 0U;
-		riscv32_tty.input_count = 0U;
-		riscv32_tty.line_count = 0U;
-		riscv32_tty.eof_pending = 0U;
-		memset(riscv32_tty.input_eol, 0,
-		    sizeof(riscv32_tty.input_eol));
-		riscv32_tty.input_sequence++;
-	}
+	riscv32_tty_apply_termios_locked(&riscv32_tty, termios, flush_input);
 	riscv32_tty_unlock_irqrestore(interrupts_enabled);
-	if (flush_input) {
-		thread_wakeup((event_t)&riscv32_tty.input_sequence);
-	}
+	thread_wakeup((event_t)&riscv32_tty.input_sequence);
 }
 
 uint32_t

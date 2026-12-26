@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-26: shared per-device TTY line state.
  * Line discipline extracted from riscv32/tty.c, 2026-07-14.
+ * Modified 2026-12-26: common termios mode transitions with pending input.
  */
 #ifndef _RISCV32_TTY_LINE_H_
 #define _RISCV32_TTY_LINE_H_
@@ -109,6 +110,8 @@ riscv32_tty_put_u32(uint8_t *bytes, uint32_t offset, uint32_t value)
 
 /* The owning device serializes access, including input and echo rings. */
 void riscv32_tty_set_default_termios(riscv32_tty_state_t *tty);
+void riscv32_tty_apply_termios_locked(riscv32_tty_state_t *tty,
+    const uint8_t termios[RISCV32_TTY_TERMIOS_SIZE], boolean_t flush_input);
 boolean_t riscv32_tty_receive_locked(riscv32_tty_state_t *tty, uint8_t byte,
     uint32_t *signal_out, uint32_t *pgid_out, uint32_t *sid_out);
 uint32_t riscv32_tty_copy_ready_locked(riscv32_tty_state_t *tty,

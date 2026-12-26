@@ -103,3 +103,21 @@ only actually freeing messages needs to signal shared-pool waiters. A
 timeout can leave a conservative hint until the next matching notification.
 No thread pointer is retained. See runtime `testproject.ps1 -Mode limits-check`
 for default regression, blocked senders, depletion, reuse and process exit.
+
+## Terminal and desktop ABI
+
+The opt-in `native-pty` profile exposes the fixed `/dev/ptmx` and
+`/dev/pts/0` nodes in directory listings as well as by absolute path.
+Listing a device does not grant access to the slave. The console and slave
+share mode-transition logic, not ring data. When Bash restores noncanonical
+input, uncommitted text follows older readable bytes without an extra echo
+or newline. A switch back to canonical mode marks the existing raw prefix
+readable. Explicit flush still discards the queue.
+
+Path resolution now handles repeated slashes, dot and parent components,
+relative directory descriptors and trailing slash checks within the fixed
+initrd path limit. This does not implement general symlink traversal.
+`sysinfo` and `/proc/meminfo` report the VM free list, not a boot-time
+fraction of RAM. Per-process private pages in `/proc/caribe/resources`
+measure a different pool. See runtime `-Mode tools-check`, `-Mode pty-check`
+and `-Mode terminal-check`.
