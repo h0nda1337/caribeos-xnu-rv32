@@ -39,6 +39,8 @@
 #include <stdint.h>
 
 uint64_t riscv32_timer_read(void);
+uint64_t riscv32_realtime_ns(void);
+uint64_t riscv32_boot_epoch_ns(void);
 void riscv32_timer_enable(void);
 void rtclock_intr(riscv_saved_state_t *state);
 

@@ -334,12 +334,6 @@ PE_get_default(const char *property_name, void *property_ptr,
 	return 0;
 }
 
-RV32_WEAK uint32_t
-PEGetGMTTimeOfDay(void)
-{
-	return 0;
-}
-
 RV32_WEAK void
 PESetGMTTimeOfDay(uint32_t secs)
 {

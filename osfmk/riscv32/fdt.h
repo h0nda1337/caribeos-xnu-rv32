@@ -92,6 +92,8 @@ typedef struct riscv32_fdt_info {
 	char cpu_compatible[RISCV32_FDT_CPU_STR_MAX];
 	uint32_t virtio_count;
 	riscv32_fdt_mmio_t virtio[RISCV32_FDT_MAX_VIRTIO_MMIO];
+	uint32_t goldfish_rtc_base;
+	uint32_t goldfish_rtc_size;
 } riscv32_fdt_info_t;
 
 int riscv32_fdt_scan(const void *blob, uint32_t blob_size,

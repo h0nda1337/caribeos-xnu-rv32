@@ -32,6 +32,7 @@
 
 #line 1
 #include <stdint.h>
+#include <kern/clock.h>
 #include <kern/debug.h>
 #include <kern/misc_protos.h>
 #include <mach/boolean.h>
@@ -310,6 +311,7 @@ riscv32_start_mach(void)
 	PE_init_printf(FALSE);
 	processor_bootstrap();
 	thread_bootstrap();
+	clock_config();
 
 	if (riscv32_boot_arg_has("panic-smoke")) {
 		panic("riscv32: panic-smoke requested");

@@ -38,6 +38,7 @@
 #include <kern/etimer.h>
 #include <machine/bootinfo.h>
 #include <machine/cpu_data.h>
+#include <machine/early_print.h>
 #include <machine/machine_cpu.h>
 #include <machine/machine_routines.h>
 #include <machine/timer.h>
@@ -48,9 +49,11 @@
 #define RISCV32_NSEC_PER_SEC		1000000000ULL
 #define RISCV32_SIE_STIE		0x00000020U
 #define RISCV32_SSTATUS_SPP		0x00000100U
+#define RISCV32_VIRT_RTC		0x00101000U
 
 extern int rtclock_config(void);
 extern int rtclock_init(void);
+long PEGetGMTTimeOfDay(void);
 
 kern_return_t rtclock_gettime(mach_timespec_t *cur_time);
 kern_return_t rtclock_getattr(clock_flavor_t flavor, clock_attr_t attr,
@@ -60,6 +63,8 @@ kern_return_t calend_getattr(clock_flavor_t flavor, clock_attr_t attr,
     mach_msg_type_number_t *count);
 
 static uint64_t riscv32_timebase_hz = RISCV32_DEFAULT_TIMEBASE_HZ;
+/* Published once by the boot CPU before any secondary hart is started. */
+static uint64_t riscv32_epoch_ns;
 
 __attribute__((weak)) struct clock_ops sysclk_ops = {
 	rtclock_config,
@@ -138,15 +143,77 @@ riscv32_timer_enable(void)
 int
 rtclock_config(void)
 {
+	const riscv32_bootinfo_t *info = riscv32_bootinfo();
+	volatile const uint32_t *rtc;
+	uint32_t low, high;
+	uint64_t sample, uptime;
+
+	riscv32_timer_configure_timebase();
+	if (info == NULL || info->goldfish_rtc_base != RISCV32_VIRT_RTC ||
+	    info->goldfish_rtc_size != 0x1000U) {
+		riscv32_early_puts("[XNU-CaribeOS] clock: no virt RTC; uptime only\n");
+		return 1;
+	}
+
+	/* The Goldfish low word latches the high word. Sample only here,
+	 * under the supervisor identity map, not in a user pmap or IRQ. */
+	rtc = (volatile const uint32_t *)(uintptr_t)RISCV32_VIRT_RTC;
+	__asm__ volatile("fence iorw, iorw" ::: "memory");
+	low = rtc[0];
+	__asm__ volatile("fence iorw, iorw" ::: "memory");
+	high = rtc[1];
+	__asm__ volatile("fence iorw, iorw" ::: "memory");
+	uptime = mach_absolute_time();
+	sample = ((uint64_t)high << 32) | low;
+	if (sample <= uptime || sample > INT64_MAX) {
+		riscv32_early_puts("[XNU-CaribeOS] clock: invalid RTC; uptime only\n");
+		return 1;
+	}
+	riscv32_epoch_ns = sample - uptime;
+	riscv32_early_puts("[XNU-CaribeOS] clock: google,goldfish-rtc UTC ns=");
+	riscv32_early_puthex32(high);
+	riscv32_early_puts(":");
+	riscv32_early_puthex32(low);
+	riscv32_early_puts("\n");
 	return 1;
+}
+
+uint64_t
+riscv32_realtime_ns(void)
+{
+	return riscv32_epoch_ns + mach_absolute_time();
+}
+
+uint64_t
+riscv32_boot_epoch_ns(void)
+{
+	return riscv32_epoch_ns;
+}
+
+/* The legacy platform calendar uses signed long on RV32. Do not
+ * wrap it in 2038; the time64 syscall still has the full epoch. */
+__attribute__((weak)) long
+PEGetGMTTimeOfDay(void)
+{
+	uint64_t secs = riscv32_realtime_ns() / RISCV32_NSEC_PER_SEC;
+	return riscv32_epoch_ns && secs <= INT32_MAX ? (long)secs : 0;
 }
 
 int
 rtclock_init(void)
 {
 	cpu_init();
-	riscv32_timer_configure_timebase();
 	clock_timebase_init();
+	if (get_cpu_number() == 0 && PEGetGMTTimeOfDay() > 0) {
+		clock_sec_t secs;
+		clock_nsec_t nsecs;
+
+		clock_initialize_calendar();
+		clock_get_calendar_nanotime(&secs, &nsecs);
+		riscv32_early_puts("[XNU-CaribeOS] Mach calendar UTC seconds=");
+		riscv32_early_putdec(secs);
+		riscv32_early_puts("\n");
+	}
 	ml_init_lock_timeout();
 	ml_init_delay_spin_threshold(10);
 	riscv32_timer_enable();

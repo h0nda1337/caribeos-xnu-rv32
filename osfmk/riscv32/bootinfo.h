@@ -166,6 +166,8 @@ typedef struct riscv32_bootinfo {
 	uint32_t memory_map_source;
 	uint32_t virtio_count;
 	riscv32_fdt_mmio_t virtio[RISCV32_FDT_MAX_VIRTIO_MMIO];
+	uint32_t goldfish_rtc_base;
+	uint32_t goldfish_rtc_size;
 } riscv32_bootinfo_t;
 
 void riscv32_bootinfo_init(uint32_t hartid, uintptr_t dtb,

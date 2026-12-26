@@ -53,6 +53,7 @@
 #include <machine/linux_process.h>
 #include <machine/linux_signal.h>
 #include <machine/pmap.h>
+#include <machine/timer.h>
 #include <machine/tty.h>
 #include "pty.h"
 #include <mach/mach_time.h>
@@ -251,6 +252,7 @@
 #define RISCV32_LINUX_ESPIPE	29U
 #define RISCV32_LINUX_EROFS	30U
 #define RISCV32_LINUX_EPIPE	32U
+#define RISCV32_LINUX_EOVERFLOW	75U
 #define RISCV32_LINUX_ENAMETOOLONG 36U
 #define RISCV32_LINUX_ELOOP 40U
 #define RISCV32_LINUX_ERANGE	34U
@@ -2301,6 +2303,23 @@ riscv32_linux_text_append_dec(char **cursor, uint32_t *remaining,
 }
 
 static void
+riscv32_linux_text_append_dec64(char **cursor, uint32_t *remaining,
+    uint64_t value)
+{
+	char tail[10];
+	uint32_t count = 0;
+
+	while (value > UINT32_MAX) {
+		tail[count++] = (char)('0' + value % 10U);
+		value /= 10U;
+	}
+	riscv32_linux_text_append_dec(cursor, remaining, (uint32_t)value);
+	while (count != 0U) {
+		riscv32_linux_text_append_char(cursor, remaining, tail[--count]);
+	}
+}
+
+static void
 riscv32_linux_text_append_hex32(char **cursor, uint32_t *remaining,
     uint32_t value)
 {
@@ -2607,7 +2626,10 @@ riscv32_linux_proc_stat_text(void)
 	}
 	riscv32_linux_text_append_cstr(&cursor, &remaining, "intr 0\n");
 	riscv32_linux_text_append_cstr(&cursor, &remaining, "ctxt 0\n");
-	riscv32_linux_text_append_cstr(&cursor, &remaining, "btime 0\n");
+	riscv32_linux_text_append_cstr(&cursor, &remaining, "btime ");
+	riscv32_linux_text_append_dec64(&cursor, &remaining,
+	    riscv32_boot_epoch_ns() / RISCV32_LINUX_NSEC_PER_SEC);
+	riscv32_linux_text_append_char(&cursor, &remaining, '\n');
 	riscv32_linux_text_append_cstr(&cursor, &remaining, "processes ");
 	riscv32_linux_process_get_stats(&process_stats);
 	riscv32_linux_text_append_dec(&cursor, &remaining,
@@ -8305,14 +8327,22 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 static boolean_t
 riscv32_linux_sys_clock_gettime(riscv_saved_state_t *state, boolean_t time64)
 {
+	uint32_t clock_id = state->thread.x[RISCV_X_A0];
 	uint32_t user_ts = state->thread.x[RISCV_X_A1];
-	uint64_t secs;
-	uint64_t nsecs;
+	uint64_t now, secs, nsecs;
 	boolean_t ok;
 
-	riscv32_linux_time_now(&secs, &nsecs);
+	/* CLOCK_REALTIME and CLOCK_REALTIME_COARSE use the UTC epoch;
+	 * interval, accounting and scheduler clocks remain boot-relative. */
+	now = (clock_id == 0U || clock_id == 5U) ?
+	    riscv32_realtime_ns() : mach_absolute_time();
+	secs = now / RISCV32_LINUX_NSEC_PER_SEC;
+	nsecs = now % RISCV32_LINUX_NSEC_PER_SEC;
 	if (time64) {
 		ok = riscv32_linux_copyout_timespec64(user_ts, secs, nsecs);
+	} else if (secs > INT32_MAX) {
+		riscv32_linux_return_errno(state, RISCV32_LINUX_EOVERFLOW);
+		return TRUE;
 	} else {
 		ok = riscv32_linux_copyout_timespec32(user_ts, secs, nsecs);
 	}
@@ -8399,10 +8429,14 @@ riscv32_linux_sys_gettimeofday(riscv_saved_state_t *state)
 	uint32_t user_tv = state->thread.x[RISCV_X_A0];
 	uint32_t user_tz = state->thread.x[RISCV_X_A1];
 	uint8_t tz[8];
-	uint64_t secs;
-	uint64_t nsecs;
+	uint64_t now = riscv32_realtime_ns();
+	uint64_t secs = now / RISCV32_LINUX_NSEC_PER_SEC;
+	uint64_t nsecs = now % RISCV32_LINUX_NSEC_PER_SEC;
 
-	riscv32_linux_time_now(&secs, &nsecs);
+	if (user_tv != 0 && secs > INT32_MAX) {
+		riscv32_linux_return_errno(state, RISCV32_LINUX_EOVERFLOW);
+		return TRUE;
+	}
 	if (user_tv != 0 &&
 	    !riscv32_linux_copyout_timeval32(user_tv, secs, nsecs / 1000ULL)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);

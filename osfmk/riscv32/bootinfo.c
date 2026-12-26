@@ -392,6 +392,8 @@ riscv32_bootinfo_apply_fdt(void)
 	}
 
 	riscv32_bootinfo_store.virtio_count = fdt.virtio_count;
+	riscv32_bootinfo_store.goldfish_rtc_base = fdt.goldfish_rtc_base;
+	riscv32_bootinfo_store.goldfish_rtc_size = fdt.goldfish_rtc_size;
 	for (i = 0; i < fdt.virtio_count; i++) {
 		riscv32_bootinfo_store.virtio[i] = fdt.virtio[i];
 	}

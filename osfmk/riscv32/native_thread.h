@@ -59,9 +59,12 @@
 #define CARIBE_THREAD_LOCAL_HEAP_ACTIVE 1U
 #define CARIBE_THREAD_HAS_LOCAL_STATS 2U
 /* CLOCK output only: reserved[0:1] contain monotonic nanoseconds, low/high.
+   Words 2:3 hold UTC ns for the same instant, zero if no RTC was sampled.
    All reserved words must still be zero on input for every operation. */
 #define CARIBE_THREAD_TIME_LOW 0U
 #define CARIBE_THREAD_TIME_HIGH 1U
+#define CARIBE_THREAD_UTC_LOW 2U
+#define CARIBE_THREAD_UTC_HIGH 3U
 /* STATS output only: actual native sleep thread_block calls. */
 #define CARIBE_THREAD_SLEEP_WAITS 2U
 #define CARIBE_THREAD_MAX 16U

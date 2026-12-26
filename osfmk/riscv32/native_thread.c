@@ -47,6 +47,7 @@
 #include <kern/thread.h>
 #include <kern/wait_queue.h>
 #include <mach/mach_time.h>
+#include <machine/timer.h>
 #include <mach/thread_act_server.h>
 #include <string.h>
 extern kern_return_t thread_create(task_t task, thread_t *new_thread);
@@ -466,10 +467,15 @@ int riscv32_native_thread_ioctl(uint32_t request, uint32_t user_arg)
         return 0;
     }
     if (arg.operation == CARIBE_THREAD_CLOCK) {
-        uint64_t now;
+        uint64_t now, epoch = riscv32_boot_epoch_ns();
         absolutetime_to_nanoseconds(mach_absolute_time(), &now);
         arg.reserved[CARIBE_THREAD_TIME_LOW] = (uint32_t)now;
         arg.reserved[CARIBE_THREAD_TIME_HIGH] = (uint32_t)(now >> 32);
+        if (epoch) {
+            uint64_t utc = epoch + now;
+            arg.reserved[CARIBE_THREAD_UTC_LOW] = (uint32_t)utc;
+            arg.reserved[CARIBE_THREAD_UTC_HIGH] = (uint32_t)(utc >> 32);
+        }
         return riscv32_copyout(&arg, user_arg, sizeof(arg)) ? NT_FAULT : 0;
     }
     if (arg.operation == CARIBE_THREAD_SLEEP) {

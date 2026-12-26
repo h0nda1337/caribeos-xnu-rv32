@@ -73,6 +73,11 @@ typedef struct riscv32_fdt_node {
 	uint8_t is_aclint;
 	uint8_t is_virtio;
 	uint8_t is_interrupt_controller;
+	uint8_t is_goldfish_rtc;
+	uint8_t simple_bus;
+	uint8_t identity_ranges;
+	uint8_t reg_fits_rv32;
+	uint8_t disabled;
 } riscv32_fdt_node_t;
 
 static void
@@ -404,6 +409,7 @@ riscv32_fdt_scan(const void *blob, uint32_t blob_size,
 			if (depth >= 0) {
 				node.parent_addr_cells = stack[depth].child_addr_cells;
 				node.parent_size_cells = stack[depth].child_size_cells;
+				node.disabled = stack[depth].disabled;
 			} else {
 				node.parent_addr_cells = FDT_DEFAULT_ADDR_CELLS;
 				node.parent_size_cells = FDT_DEFAULT_SIZE_CELLS;
@@ -417,6 +423,15 @@ riscv32_fdt_scan(const void *blob, uint32_t blob_size,
 				return -1;
 			}
 			fdt_commit_node(&stack[depth], info);
+			/* Only the identity-translated simple bus on QEMU virt is
+			 * supported. Never turn a truncated 64-bit reg into MMIO. */
+			if (depth == 2 && stack[2].is_goldfish_rtc &&
+			    !stack[2].disabled && stack[2].reg_fits_rv32 &&
+			    stack[1].simple_bus && stack[1].identity_ranges &&
+			    fdt_streq(info->root_compatible, "riscv-virtio")) {
+				info->goldfish_rtc_base = stack[2].reg_base;
+				info->goldfish_rtc_size = stack[2].reg_size;
+			}
 			depth--;
 			break;
 		case FDT_PROP: {
@@ -461,6 +476,14 @@ riscv32_fdt_scan(const void *blob, uint32_t blob_size,
 				if (fdt_string_list_contains(prop, len, "memory")) {
 					node->is_memory = 1U;
 				}
+			} else if (fdt_streq(name, "status")) {
+				if (len == 0 || prop[len - 1U] != 0 ||
+				    (!fdt_streq_len((const char *)prop, len - 1U, "okay") &&
+				    !fdt_streq_len((const char *)prop, len - 1U, "ok"))) {
+					node->disabled = 1U;
+				}
+			} else if (fdt_streq(name, "ranges")) {
+				node->identity_ranges = len == 0U;
 			} else if (fdt_streq(name, "compatible")) {
 				if (depth == 0) {
 					fdt_copy_string(info->root_compatible,
@@ -469,6 +492,12 @@ riscv32_fdt_scan(const void *blob, uint32_t blob_size,
 				}
 				fdt_copy_string(node->compatible,
 				    RISCV32_FDT_CPU_STR_MAX, prop, len);
+				if (len != 0 && prop[len - 1U] == 0) {
+					node->simple_bus = fdt_string_list_contains(prop,
+					    len, "simple-bus");
+					node->is_goldfish_rtc = fdt_string_list_contains(prop,
+					    len, "google,goldfish-rtc");
+				}
 				if (fdt_string_list_contains(prop, len, "ns16550a")) {
 					node->is_uart = 1U;
 				}
@@ -510,6 +539,10 @@ riscv32_fdt_scan(const void *blob, uint32_t blob_size,
 				    &node->reg_size) == 0) {
 					node->have_reg = 1U;
 					node->hart_id = node->reg_base;
+					node->reg_fits_rv32 = len == 16U &&
+					    node->parent_addr_cells == 2U &&
+					    node->parent_size_cells == 2U &&
+					    fdt_be32(prop) == 0U && fdt_be32(prop + 8) == 0U;
 				}
 			}
 			break;
