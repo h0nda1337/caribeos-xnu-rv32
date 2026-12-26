@@ -107,6 +107,7 @@ evidence boundary and [RESTORE.md](RESTORE.md) for recovery.
 - [Roadmap](ROADMAP.md), [support](SUPPORT.md), and [security](SECURITY.md)
 - [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
 - [License review](docs/PUBLIC_LICENSE_REVIEW.md) and [third parties](THIRD_PARTY.md)
+- [Contributors](CONTRIBUTORS.md): h0nda1337 and OpenAI Codex (AI coding contributor)
 - [Development with Codex](docs/DEVELOPMENT_WITH_CODEX.md) and [citation](CITATION.cff)
 
 ## Reporting Problems
