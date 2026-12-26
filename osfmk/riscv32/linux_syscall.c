@@ -36,6 +36,7 @@
  * 2026-12-26: opt-in PTY descriptors for the native Syllable terminal.
  * 2026-12-26: report live VM counts, match console fd identity and resolve dot components.
  * 2026-12-26: unnamed local streams, shared descriptor readiness and half-close.
+ * 2026-12-26: RV32 SCM_RIGHTS with bounded queues and OFD ownership transfer.
  */
 
 #line 1
@@ -5298,6 +5299,126 @@ riscv32_linux_sockopt(riscv_saved_state_t *state, uint32_t handle)
 	    state->thread.x[RISCV_X_A4], value, size);
 }
 
+/* Validate the wire layout and pin descriptions before entering a wait.
+ * Never put guest descriptor numbers or pointers in the transport. */
+static uint32_t
+riscv32_linux_unix_pin(riscv32_unix_io_t *io)
+{
+	uint32_t control[RV_UNIX_RIGHTS_MAX * 4U];
+	uint32_t pos = 0, size = io->msg.controllen;
+	const uint32_t header = sizeof(riscv32_unix_cmsghdr_t);
+
+	if (!size) return 0;
+	if (size > sizeof(control) || size < header) return RISCV32_LINUX_EINVAL;
+	if (riscv32_copyin(io->msg.control, control, size))
+		return RISCV32_LINUX_EFAULT;
+	while (pos < size) {
+		uint32_t *cmsg = &control[pos / 4U], len, i;
+		if (size - pos < header) return RISCV32_LINUX_EINVAL;
+		len = cmsg[0];
+		if (len < header || len > size - pos || (len & 3U))
+			return RISCV32_LINUX_EINVAL;
+		if (cmsg[1] != 1U || cmsg[2] != 1U) return RISCV32_LINUX_ENOTSUP;
+		for (i = header / 4U; i < len / 4U; i++) {
+			riscv32_linux_fd_t *file = riscv32_linux_fd_ref(cmsg[i]);
+			if (!file) return RISCV32_LINUX_EBADF;
+			if (io->rights.count == RV_UNIX_RIGHTS_MAX) return RISCV32_LINUX_EINVAL;
+			/* Reject socket cycles, devices, procfs and native endpoints. */
+			switch (file->kind) {
+			case RISCV32_LINUX_FD_INITRD:
+			case RISCV32_LINUX_FD_NULL:
+			case RISCV32_LINUX_FD_PIPE:
+			case RISCV32_LINUX_FD_EVENTFD:
+				break;
+			default:
+				return RISCV32_LINUX_ENOTSUP;
+			}
+			if (!riscv32_linux_ofd_retain(file->pool_id)) return RISCV32_LINUX_EBADF;
+			io->rights.ids[io->rights.count++] = file->pool_id;
+		}
+		pos += len;
+	}
+	return 0;
+}
+
+void
+riscv32_linux_unix_drop(const riscv32_unix_rights_t *rights)
+{
+	uint32_t i;
+	for (i = 0; i < rights->count; i++) riscv32_linux_ofd_release(rights->ids[i]);
+}
+
+/* Called under the transport lock after payload copy, before queue commit.
+ * Only the process controller can change the descriptor table. Native
+ * workers are restricted to their separate ecall surface. */
+uint32_t
+riscv32_linux_unix_deliver(riscv32_unix_io_t *io,
+    const riscv32_unix_rights_t *rights)
+{
+	uint32_t i, count = rights ? rights->count : 0U;
+	uint32_t n = count > io->room ? io->room : count;
+	uint32_t control[3U + RV_UNIX_RIGHTS_MAX];
+	riscv32_unix_msghdr_t result = io->msg;
+
+	if (io->msg_addr) {
+		result.namelen = result.controllen = 0;
+		result.flags = io->flags & RV_MSG_CMSG_CLOEXEC;
+		if (n < count) result.flags |= RV_MSG_CTRUNC;
+		if (n) {
+			result.controllen = (3U + n) * sizeof(uint32_t);
+			control[0] = result.controllen;
+			control[1] = control[2] = 1U; /* SOL_SOCKET, SCM_RIGHTS */
+			for (i = 0; i < n; i++) control[3U + i] = io->slots[i];
+			if (riscv32_copyout(control, result.control, result.controllen))
+				return RISCV32_LINUX_EFAULT;
+		}
+		if (riscv32_copyout(&result, io->msg_addr, sizeof(result)))
+			return RISCV32_LINUX_EFAULT;
+	}
+
+	if (io->flags & RV_MSG_PEEK) {
+		/* The queued references must remain in place. Failure rolls
+		 * back the prefix after the transport lock is dropped. */
+		for (i = 0; i < n; i++) {
+			if (!riscv32_linux_ofd_retain(rights->ids[i])) return RISCV32_LINUX_EMFILE;
+			io->rights.ids[io->rights.count++] = rights->ids[i];
+		}
+	} else if (rights) io->rights = *rights;
+	io->installed = n;
+	return 0;
+}
+
+static void
+riscv32_linux_unix_slots(riscv32_unix_io_t *io)
+{
+	uint32_t fd, max;
+	const uint32_t header = sizeof(riscv32_unix_cmsghdr_t);
+
+	if (!io->msg.control || io->msg.controllen <= header) return;
+	max = (io->msg.controllen - header) / sizeof(uint32_t);
+	if (max > RV_UNIX_RIGHTS_MAX) max = RV_UNIX_RIGHTS_MAX;
+	for (fd = 0; fd < RISCV32_LINUX_FD_FIRST + RISCV32_LINUX_FD_MAX &&
+	    io->room < max; fd++) {
+		if (!riscv32_linux_fd_entry(fd)->ofd_id) io->slots[io->room++] = fd;
+	}
+}
+
+static void
+riscv32_linux_unix_finish(riscv32_unix_io_t *io)
+{
+	uint32_t i;
+
+	for (i = 0; i < io->installed; i++) {
+		riscv32_linux_process_fd_t *entry = riscv32_linux_fd_entry(io->slots[i]);
+		if (entry->ofd_id) panic("riscv32: unexpected occupied SCM_RIGHTS slot");
+		entry->descriptor_flags = (io->flags & RV_MSG_CMSG_CLOEXEC) ?
+		    RISCV32_LINUX_FD_CLOEXEC : 0U;
+		entry->ofd_id = io->rights.ids[i];
+	}
+	/* Rollback, normal reads without a control buffer, and truncation. */
+	for (; i < io->rights.count; i++) riscv32_linux_ofd_release(io->rights.ids[i]);
+}
+
 static uint32_t
 riscv32_linux_socket_io(riscv_saved_state_t *state, const riscv32_linux_fd_t *desc,
     uint32_t call, uint32_t *done)
@@ -5309,7 +5430,19 @@ riscv32_linux_socket_io(riscv_saved_state_t *state, const riscv32_linux_fd_t *de
 	boolean_t sending = FALSE, vector = FALSE;
 	uint16_t family = 1U;
 
+	riscv32_linux_zero(&io, sizeof(io));
 	switch (call) {
+	case RISCV32_LINUX_SYS_SENDMSG:
+	case RISCV32_LINUX_SYS_RECVMSG:
+		vector = TRUE;
+		sending = call == RISCV32_LINUX_SYS_SENDMSG;
+		flags = a2;
+		io.msg_addr = a1;
+		if (riscv32_copyin(a1, &io.msg, sizeof(io.msg))) return RISCV32_LINUX_EFAULT;
+		if (sending && io.msg.name && io.msg.namelen) return RISCV32_LINUX_EISCONN;
+		a1 = io.msg.iov;
+		a2 = io.msg.iovlen;
+		break;
 	case RISCV32_LINUX_SYS_GETSOCKNAME:
 	case RISCV32_LINUX_SYS_GETPEERNAME:
 		return riscv32_linux_sock_result(a1, a2, &family, sizeof(family));
@@ -5343,9 +5476,9 @@ riscv32_linux_socket_io(riscv_saved_state_t *state, const riscv32_linux_fd_t *de
 	default:
 		return RISCV32_LINUX_ENOTSUP;
 	}
-	if (flags & ~(RV_MSG_DONTWAIT | (sending ? RV_MSG_NOSIGNAL : RV_MSG_PEEK)))
+	if (flags & ~(RV_MSG_DONTWAIT | (sending ? RV_MSG_NOSIGNAL : RV_MSG_PEEK) |
+	    (call == RISCV32_LINUX_SYS_RECVMSG ? RV_MSG_CMSG_CLOEXEC : 0U)))
 		return RISCV32_LINUX_ENOTSUP;
-	riscv32_linux_zero(&io, sizeof(io));
 	io.flags = flags;
 	if (desc->status_flags & RISCV32_LINUX_O_NONBLOCK) io.flags |= RV_MSG_DONTWAIT;
 	if (vector) {
@@ -5365,7 +5498,19 @@ riscv32_linux_socket_io(riscv_saved_state_t *state, const riscv32_linux_fd_t *de
 			return RISCV32_LINUX_EFAULT;
 		io.length += length;
 	}
+	if (io.msg_addr) {
+		if (sending) {
+			error = riscv32_linux_unix_pin(&io);
+			if (error) {
+				riscv32_linux_unix_drop(&io.rights);
+				return error;
+			}
+		} else riscv32_linux_unix_slots(&io);
+	}
 	error = riscv32_unix_transfer(handle, sending, &io);
+	if (!error && !sending && io.msg_addr && !io.done)
+		error = riscv32_linux_unix_deliver(&io, NULL);
+	riscv32_linux_unix_finish(&io);
 	if (error == RISCV32_LINUX_EPIPE && !(flags & RV_MSG_NOSIGNAL))
 		(void)riscv32_linux_signal_queue(riscv32_linux_process_current(),
 		    RISCV32_LINUX_SIGPIPE, riscv32_linux_current_pid(), 0U, 0U, 0U);

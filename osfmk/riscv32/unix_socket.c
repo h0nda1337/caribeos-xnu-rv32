@@ -48,8 +48,17 @@
 #define LOCAL_POLLNVAL 0x20U
 #define LOCAL_POLLRDHUP 0x2000U
 
+#define LOCAL_MARKS 8U
+
+typedef struct {
+	uint32_t start, length;
+	riscv32_unix_rights_t rights;
+} local_mark_t;
+
 typedef struct {
 	uint32_t head, used;
+	uint32_t first, count;
+	local_mark_t marks[LOCAL_MARKS];
 	uint8_t data[RV_UNIX_CAPACITY];
 } local_queue_t;
 
@@ -98,6 +107,7 @@ riscv32_unix_pair(uint32_t pid, uint32_t uid, uint32_t gid,
 			p->open[side] = TRUE;
 			p->read_shut[side] = p->write_shut[side] = FALSE;
 			p->input[side].head = p->input[side].used = 0;
+			p->input[side].first = p->input[side].count = 0;
 			handles[side] = p->key | side;
 		}
 		simple_unlock(&local_lock);
@@ -112,6 +122,8 @@ shut(uint32_t handle, uint32_t how, boolean_t closing)
 {
 	uint32_t side = handle & 1U;
 	local_pair_t *p;
+	riscv32_unix_rights_t drop[LOCAL_MARKS];
+	uint32_t discard = 0;
 
 	if (how > 2U) return LOCAL_EINVAL;
 	simple_lock(&local_lock);
@@ -119,13 +131,20 @@ shut(uint32_t handle, uint32_t how, boolean_t closing)
 	if (p) {
 		if (how != 1U) {
 			p->read_shut[side] = TRUE;
-			p->input[side].used = 0;
+			local_queue_t *q = &p->input[side];
+			q->used = 0;
+			while (q->count) {
+				drop[discard++] = q->marks[q->first].rights;
+				q->first = (q->first + 1U) % LOCAL_MARKS;
+				q->count--;
+			}
 		}
 		if (how != 0U) p->write_shut[side] = TRUE;
 		if (closing) p->open[side] = FALSE;
 	}
 	simple_unlock(&local_lock);
 	if (!p) return LOCAL_EBADF;
+	while (discard) riscv32_linux_unix_drop(&drop[--discard]);
 	riscv32_io_notify();
 	return 0;
 }
@@ -217,6 +236,7 @@ riscv32_unix_transfer(uint32_t handle, boolean_t sending, riscv32_unix_io_t *io)
 	uint32_t n, seq, error;
 	local_pair_t *p;
 	local_queue_t *q;
+	const riscv32_unix_rights_t *record = NULL;
 
 	io->done = 0;
 	if (!io->length) return 0;
@@ -234,6 +254,7 @@ riscv32_unix_transfer(uint32_t handle, boolean_t sending, riscv32_unix_io_t *io)
 			return LOCAL_EPIPE;
 		}
 		n = sending ? RV_UNIX_CAPACITY - q->used : q->used;
+		if (sending && io->rights.count && q->count == LOCAL_MARKS) n = 0;
 		if (n) break;
 		if (!sending && (p->read_shut[side] || p->write_shut[peer])) {
 			simple_unlock(&local_lock);
@@ -245,12 +266,38 @@ riscv32_unix_transfer(uint32_t handle, boolean_t sending, riscv32_unix_io_t *io)
 		if (error) return error;
 	}
 	if (n > io->length) n = io->length;
+	/* Deliver one rights record when the first byte of its send is
+	 * reached. A recvmsg may include preceding plain data, but cannot
+	 * cross the end of the marked send in that same call. */
+	if (!sending && q->count) {
+		local_mark_t *m = &q->marks[q->first];
+		uint32_t offset = (m->start + RV_UNIX_CAPACITY - q->head) %
+		    RV_UNIX_CAPACITY;
+		if (offset < n) {
+			record = &m->rights;
+			if (n > offset + m->length) n = offset + m->length;
+		}
+	}
 	error = copy_vectors(q, sending, io, n);
+	if (!error && !sending)
+		error = riscv32_linux_unix_deliver(io, record);
 	if (!error) {
 		io->done = n;
 		if (sending) {
+			if (io->rights.count) {
+				local_mark_t *m = &q->marks[(q->first + q->count) % LOCAL_MARKS];
+				m->start = (q->head + q->used) % RV_UNIX_CAPACITY;
+				m->length = n;
+				m->rights = io->rights;
+				q->count++;
+				io->rights.count = 0;
+			}
 			q->used += n;
 		} else if (!(io->flags & RV_MSG_PEEK)) {
+			if (record) {
+				q->first = (q->first + 1U) % LOCAL_MARKS;
+				q->count--;
+			}
 			q->head = (q->head + n) % RV_UNIX_CAPACITY;
 			q->used -= n;
 		}

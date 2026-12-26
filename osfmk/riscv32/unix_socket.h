@@ -38,6 +38,23 @@
 #define RV_MSG_PEEK 0x02U
 #define RV_MSG_DONTWAIT 0x40U
 #define RV_MSG_NOSIGNAL 0x4000U
+#define RV_UNIX_RIGHTS_MAX 8U
+#define RV_MSG_CTRUNC 0x08U
+#define RV_MSG_CMSG_CLOEXEC 0x40000000U
+
+typedef struct {
+	uint32_t count;
+	uint32_t ids[RV_UNIX_RIGHTS_MAX];
+} riscv32_unix_rights_t;
+
+/* RV32 msghdr and cmsghdr, not native XNU socket structures. */
+typedef struct {
+	uint32_t name, namelen, iov, iovlen, control, controllen, flags;
+} riscv32_unix_msghdr_t;
+
+typedef struct {
+	uint32_t length, level, type;
+} riscv32_unix_cmsghdr_t;
 
 typedef struct {
 	uint32_t address, length;
@@ -46,6 +63,10 @@ typedef struct {
 typedef struct {
 	riscv32_unix_iovec_t vec[RV_UNIX_IOV_MAX];
 	uint32_t count, length, flags, done;
+	uint32_t msg_addr;
+	riscv32_unix_msghdr_t msg;
+	riscv32_unix_rights_t rights;
+	uint32_t room, installed, slots[RV_UNIX_RIGHTS_MAX];
 } riscv32_unix_io_t;
 
 void riscv32_unix_init(void);
@@ -58,5 +79,11 @@ uint32_t riscv32_unix_transfer(uint32_t handle, boolean_t sending,
 uint32_t riscv32_unix_poll(uint32_t handle, uint32_t events);
 uint32_t riscv32_unix_info(uint32_t handle, uint32_t *queued,
     uint32_t credentials[3]);
+
+/* The caller owns the OFDs. The queue takes ownership on a successful
+ * send and returns it on a consuming receive. Peek duplicates instead. */
+void riscv32_linux_unix_drop(const riscv32_unix_rights_t *rights);
+uint32_t riscv32_linux_unix_deliver(riscv32_unix_io_t *io,
+    const riscv32_unix_rights_t *rights);
 
 #endif
