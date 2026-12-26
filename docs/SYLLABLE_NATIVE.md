@@ -68,3 +68,13 @@ bits, lock order and process cleanup rules are unchanged. Keep the matching
 runtime header and native sync probe together. The new table was exercised
 to exhaustion, recycled and checked with gates A-E on OpenSBI UP/SMP2 and
 SecureSBI SMP2, with RV32 userspace still on the boot CPU.
+
+The surface ECALL also accepts `CARIBE_SURFACE_LOCAL_STATS` (operation 6).
+It returns unique pixel objects, mapped views and wired pages for the
+current PID and pmap under the area lock. No handle or other PID is an
+input, and global allocation counters are not returned. A FileBrowser
+can therefore check its own lifetime while another client keeps drawing.
+The existing global counters still cover the entire session at logout.
+The PNG gate verifies zero local views before clone, one after clone,
+zero after release while the server retains its view, and eight views
+on ten pages with the gallery alive.

@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created for native Syllable shared areas on XNU RV32, 2026-10-12.
  * Modified 2026-12-26: opt-in surface ECALL with one-shot channel binding.
+ * Modified 2026-12-26: expose per-image pixel mapping counts.
  */
 #ifndef CARIBE_NATIVE_AREA_H
 #define CARIBE_NATIVE_AREA_H
@@ -39,6 +40,8 @@
 #define CARIBE_AREA_DELETE 3U
 #define CARIBE_AREA_INFO 4U
 #define CARIBE_AREA_STATS 5U
+/* Surface ECALL only: unique objects, views and pages in the caller's pmap. */
+#define CARIBE_SURFACE_LOCAL_STATS 6U
 /* Surface CREATE/CLONE: id is the app channel on input, local view on output.
  * CLONE also supplies the creator view in source and its rounded byte size. */
 #define CARIBE_SURFACE_ECALL 0x05000005U

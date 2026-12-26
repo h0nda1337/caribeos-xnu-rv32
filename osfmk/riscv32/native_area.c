@@ -30,6 +30,7 @@
  * Bounded wired shared objects and independently protected Sv32 views.
  * Modified 2026-11-29: optional recipient-bound pixel surfaces in a separate arena.
  * Modified 2026-12-26: bind to live IPC channels and isolate surface lifetimes.
+ * Modified 2026-12-26: account for each GUI client's live views independently.
  */
 #include <machine/native_area.h>
 #include <machine/bootinfo.h>
@@ -255,10 +256,30 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
             channel = arg.id;
             if (!riscv32_native_ipc_surface_peers(channel, &creator, &recipient) ||
                 process->pid != (arg.operation == CARIBE_AREA_CREATE ? creator : recipient)) return AREA_PERM;
+        } else if (arg.operation == CARIBE_SURFACE_LOCAL_STATS) {
+            if (arg.id || arg.source || arg.size || arg.protection) return AREA_INVAL;
         } else if (arg.operation != CARIBE_AREA_DELETE && arg.operation != CARIBE_AREA_STATS) return AREA_INVAL;
     }
     area_init();
     lock_areas();
+    if (surface && arg.operation == CARIBE_SURFACE_LOCAL_STATS) {
+        uint8_t seen[CARIBE_AREA_MAX_OBJECTS] = {0};
+        arg.views = arg.pages = arg.objects = 0;
+        arg.allocations = arg.frees = 0;
+        for (i = 0; i < CARIBE_AREA_MAX_VIEWS; ++i) {
+            view = &views[i];
+            if (view->owner != process->pid || view->pmap != process->pmap) continue;
+            object = &objects[view->object];
+            if (!object->channel) continue;
+            ++arg.views;
+            if (!seen[view->object]) {
+                seen[view->object] = 1;
+                ++arg.objects;
+                arg.pages += object->count;
+            }
+        }
+        goto output;
+    }
     if (arg.operation == CARIBE_AREA_STATS) {
         arg.objects = arg.views = arg.pages = 0;
         for (i = 0; i < CARIBE_AREA_MAX_OBJECTS; i++) arg.objects += objects[i].references != 0;
