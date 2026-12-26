@@ -45,8 +45,5 @@ uint32_t riscv32_pty_write(boolean_t master, uint32_t user, uint32_t len,
 uint32_t riscv32_pty_ioctl(boolean_t master, uint32_t request, uint32_t arg,
     uint32_t pid, uint32_t sid, uint32_t pgid);
 uint32_t riscv32_pty_poll(boolean_t master, uint32_t events);
-uint32_t riscv32_pty_sequence(void);
-uint32_t riscv32_pty_wait(riscv32_linux_process_t *process,
-    uint32_t expected, boolean_t timed, uint64_t deadline);
 
 #endif

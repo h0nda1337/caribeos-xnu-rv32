@@ -38,6 +38,7 @@
 #include <string.h>
 #include "tty_line.h"
 #include "pty.h"
+#include "io_wait.h"
 
 #define PTY_OUT 8192U
 #define PTY_EPERM 1U
@@ -61,60 +62,12 @@ static struct {
 	boolean_t locked, connected;
 } pair;
 static uint32_t generation;
-static uint32_t sequence;
 static decl_simple_lock_data(, pair_lock)
 
 void
 riscv32_pty_init(void)
 {
 	simple_lock_init(&pair_lock, 0);
-}
-
-static void
-notify(void)
-{
-	__sync_add_and_fetch(&sequence, 1U);
-	thread_wakeup((event_t)&sequence);
-}
-
-uint32_t
-riscv32_pty_sequence(void)
-{
-	return __sync_fetch_and_add(&sequence, 0U);
-}
-
-uint32_t
-riscv32_pty_wait(riscv32_linux_process_t *p, uint32_t expected,
-    boolean_t timed, uint64_t deadline)
-{
-	event_t saved;
-
-	/* Signals wake the process's published channel. Arm the XNU wait
-	 * before rechecking the sequence so data cannot race us to sleep. */
-	simple_lock(&p->lock);
-	saved = p->wait_channel;
-	p->wait_channel = (event_t)&sequence;
-	simple_unlock(&p->lock);
-	if (!riscv32_linux_process_transition(p, RISCV32_LINUX_PROCESS_SLEEPING))
-		panic("riscv32: PTY sleep");
-	if (timed)
-		assert_wait_deadline((event_t)&sequence, THREAD_UNINT, deadline);
-	else
-		assert_wait((event_t)&sequence, THREAD_UNINT);
-	if (expected == riscv32_pty_sequence() &&
-	    !riscv32_linux_signal_has_deliverable(p) &&
-	    (!timed || mach_absolute_time() < deadline))
-		thread_block(THREAD_CONTINUE_NULL);
-	else
-		(void)clear_wait(current_thread(), THREAD_AWAKENED);
-
-	simple_lock(&p->lock);
-	p->wait_channel = saved;
-	simple_unlock(&p->lock);
-	if (!riscv32_linux_process_transition(p, RISCV32_LINUX_PROCESS_RUNNABLE) ||
-	    !riscv32_linux_process_transition(p, RISCV32_LINUX_PROCESS_RUNNING))
-		panic("riscv32: PTY resume");
-	return riscv32_linux_signal_has_deliverable(p) ? RISCV32_TTY_EINTR : 0U;
 }
 
 boolean_t
@@ -158,7 +111,7 @@ riscv32_pty_open(boolean_t master, uint32_t master_key, uint32_t sid, uint32_t *
 	}
 	if (!error) *key = pair.key;
 	simple_unlock(&pair_lock);
-	if (!error) notify();
+	if (!error) riscv32_io_notify();
 	return error;
 }
 
@@ -189,7 +142,7 @@ riscv32_pty_close(boolean_t master, uint32_t key)
 		sid = pair.tty.session_id;
 	}
 	simple_unlock(&pair_lock);
-	notify();
+	riscv32_io_notify();
 	if (pgid && sid) (void)riscv32_tty_signal_group(pgid, sid, 1U);
 }
 
@@ -229,7 +182,7 @@ riscv32_pty_read(boolean_t master, uint32_t user, uint32_t len,
 			if (pair.count || (pair.connected && !pair.slaves)) {
 				error = pair.count ? output_read_locked(user, len, done) : PTY_EIO;
 				simple_unlock(&pair_lock);
-				if (*done) notify();
+				if (*done) riscv32_io_notify();
 				return error;
 			}
 		} else {
@@ -247,7 +200,7 @@ riscv32_pty_read(boolean_t master, uint32_t user, uint32_t len,
 					error = riscv32_tty_copy_ready_locked(t, user, len, done);
 				else if (t->eof_pending) t->eof_pending--;
 				simple_unlock(&pair_lock);
-				if (!error) notify();
+				if (!error) riscv32_io_notify();
 				return error;
 			}
 			if (!canonical && vtime && (!threshold || t->input_count)) {
@@ -259,10 +212,10 @@ riscv32_pty_read(boolean_t master, uint32_t user, uint32_t len,
 				}
 			} else deadline = 0U;
 		}
-		expected = riscv32_pty_sequence();
+		expected = riscv32_io_sequence();
 		simple_unlock(&pair_lock);
 		if (nonblocking) return RISCV32_TTY_EAGAIN;
-		error = riscv32_pty_wait(p, expected, deadline != 0U, deadline);
+		error = riscv32_io_wait(p, expected, deadline != 0U, deadline);
 		if (error) return error;
 	}
 }
@@ -332,17 +285,17 @@ riscv32_pty_write(boolean_t master, uint32_t user, uint32_t len,
 				output_put_locked(chunk[i]);
 			}
 		}
-		expected = riscv32_pty_sequence();
+		expected = riscv32_io_sequence();
 		simple_unlock(&pair_lock);
 		if (i) {
 			*done += i;
-			notify();
+			riscv32_io_notify();
 			if (sig && pgid && sid) (void)riscv32_tty_signal_group(pgid, sid, sig);
 			continue;
 		}
 		if (*done) break;
 		if (nonblocking) return RISCV32_TTY_EAGAIN;
-		error = riscv32_pty_wait(p, expected, FALSE, 0U);
+		error = riscv32_io_wait(p, expected, FALSE, 0U);
 		if (error) return error;
 	}
 	return 0U;
@@ -469,7 +422,7 @@ riscv32_pty_ioctl(boolean_t master, uint32_t request, uint32_t arg,
 	simple_unlock(&pair_lock);
 	if (signal_pgid && signal_sid)
 		(void)riscv32_tty_signal_group(signal_pgid, signal_sid, 28U);
-	if (changed) notify();
+	if (changed) riscv32_io_notify();
 	if (!error && size) {
 		if (size == sizeof(value)) memcpy(buf, &value, size);
 		if (riscv32_copyout(buf, arg, size)) error = RISCV32_TTY_EFAULT;
