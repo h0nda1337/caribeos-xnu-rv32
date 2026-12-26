@@ -31,8 +31,11 @@
  * Modified 2026-10-13: independent native-thread waits and preemption-safe locks.
  * Modified 2026-11-28: stamp sender identity and attest owned message endpoints.
  * Modified 2026-12-26: authorize surfaces from generation-checked AppServer channels.
+ * Modified 2026-12-26: wake senders by queue or shared-message pressure.
+ * Modified 2026-12-26: larger metadata tables only with native-desktop.
  */
 #include <machine/native_ipc.h>
+#include <machine/bootinfo.h>
 #include <machine/copyio.h>
 #include <machine/linux_process.h>
 #include <machine/linux_signal.h>
@@ -58,7 +61,7 @@
 #define IPC_TIMEDOUT 110
 typedef struct {
     uint32_t owner, generation, count, limit, public_port;
-    uint32_t read_sequence, write_sequence;
+    uint32_t read_sequence, write_sequence, write_interest;
     uint32_t last_sender, last_endpoint, bound_sender, bound_endpoint;
     uint32_t queue[CARIBE_IPC_MAX_QUEUE];
     char name[64];
@@ -67,7 +70,11 @@ typedef struct {
     uint32_t used, code, size, sender, endpoint[2];
     uint8_t bytes[CARIBE_IPC_MAX_PAYLOAD];
 } ipc_message_t;
-static caribe_ipc_port_t ports[CARIBE_IPC_MAX_PORTS];
+static uint32_t port_limit = CARIBE_IPC_MAX_PORTS;
+#if CARIBE_IPC_DESKTOP_PORTS > 63U || CARIBE_IPC_MAX_PORTS > CARIBE_IPC_DESKTOP_PORTS
+#error "native IPC table exceeds six-bit slot namespace"
+#endif
+static caribe_ipc_port_t ports[CARIBE_IPC_DESKTOP_PORTS];
 static ipc_message_t messages[CARIBE_IPC_MAX_MESSAGES];
 static decl_simple_lock_data(, ipc_lock);
 /* Raw native threads can compete on the same hart at kernel preemption points. */
@@ -83,6 +90,8 @@ static void ipc_unlock_queue(void)
 }
 static volatile uint32_t initialized;
 static uint32_t sends, receives, server_id, blocks, wakeups, timeouts;
+enum { IPC_WAIT_QUEUE = 1U, IPC_WAIT_POOL = 2U };
+static uint32_t pool_interest, writer_signals;
 
 static void ipc_init(void)
 {
@@ -90,6 +99,9 @@ static void ipc_init(void)
     disable_preemption();
     if (__sync_bool_compare_and_swap(&initialized, 0U, 1U)) {
         simple_lock_init(&ipc_lock, 0);
+        if (riscv32_boot_arg_has("native-desktop")) {
+            port_limit = CARIBE_IPC_DESKTOP_PORTS;
+        }
         __sync_synchronize();
         initialized = 2U;
     } else {
@@ -107,7 +119,7 @@ static uint32_t port_id(uint32_t slot)
 static caribe_ipc_port_t *get_port(uint32_t id)
 {
     uint32_t slot = (id & 63U);
-    if (slot == 0U || slot > CARIBE_IPC_MAX_PORTS) return 0;
+    if (slot == 0U || slot > port_limit) return 0;
     slot--;
     if (ports[slot].owner == 0U || port_id(slot) != id) return 0;
     return &ports[slot];
@@ -115,10 +127,31 @@ static caribe_ipc_port_t *get_port(uint32_t id)
 
 static void wake_port(caribe_ipc_port_t *port)
 {
+    port->write_interest = 0;
     __sync_add_and_fetch(&port->read_sequence, 1U);
     __sync_add_and_fetch(&port->write_sequence, 1U);
     thread_wakeup((event_t)&port->read_sequence);
     thread_wakeup((event_t)&port->write_sequence);
+}
+
+/* All interest changes and sequence snapshots are protected by ipc_lock.
+ * One wake covers every waiter on this port. A timeout can leave a stale
+ * hint, but it costs at most one extra wake and never retains a thread. */
+static void notify_writers(caribe_ipc_port_t *port)
+{
+    port->write_interest = 0;
+    writer_signals++;
+    __sync_add_and_fetch(&port->write_sequence, 1U);
+    thread_wakeup((event_t)&port->write_sequence);
+}
+
+static void pool_available(void)
+{
+    uint32_t i;
+    if (!pool_interest) return;
+    pool_interest = 0;
+    for (i = 0; i < port_limit; i++)
+        if (ports[i].write_interest & IPC_WAIT_POOL) notify_writers(&ports[i]);
 }
 
 /* Caller holds ipc_lock. The ID includes the generation, not just the slot. */
@@ -146,10 +179,10 @@ int riscv32_native_ipc_surface_peers(uint32_t channel, uint32_t *creator, uint32
     return found;
 }
 
-static void clear_port_locked(uint32_t slot)
+static uint32_t clear_port_locked(uint32_t slot)
 {
     caribe_ipc_port_t *port = &ports[slot];
-    uint32_t i;
+    uint32_t i, freed = port->count;
     for (i = 0; i < port->count; i++) {
         ipc_message_t *message = &messages[port->queue[i]];
         memset(message, 0, sizeof(*message));
@@ -162,20 +195,17 @@ static void clear_port_locked(uint32_t slot)
     port->bound_sender = port->bound_endpoint = 0;
     memset(port->name, 0, sizeof(port->name));
     wake_port(port);
+    return freed;
 }
 
 static void delete_port_locked(uint32_t slot)
 {
     uint32_t i, endpoint = port_id(slot);
-    clear_port_locked(slot);
+    uint32_t freed = clear_port_locked(slot);
     /* A bound channel cannot be the lifetime anchor for another channel. */
-    for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++)
-        if (ports[i].owner && ports[i].bound_endpoint == endpoint) clear_port_locked(i);
-    /* Pool pressure can have blocked a sender to any other port. */
-    for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
-        __sync_add_and_fetch(&ports[i].write_sequence, 1U);
-        thread_wakeup((event_t)&ports[i].write_sequence);
-    }
+    for (i = 0; i < port_limit; i++)
+        if (ports[i].owner && ports[i].bound_endpoint == endpoint) freed += clear_port_locked(i);
+    if (freed) pool_available();
 }
 
 void riscv32_native_ipc_release_owner(uint32_t pid)
@@ -183,7 +213,7 @@ void riscv32_native_ipc_release_owner(uint32_t pid)
     uint32_t i;
     if (pid == 0U || __sync_fetch_and_add(&initialized, 0U) != 2U) return;
     ipc_lock_queue();
-    for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++)
+    for (i = 0; i < port_limit; i++)
         if (ports[i].owner == pid) delete_port_locked(i);
     ipc_unlock_queue();
 }
@@ -243,10 +273,12 @@ retry:
     error = 0;
     if (arg.operation == CARIBE_IPC_STATS) {
         arg.ports = arg.messages = 0;
-        for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) arg.ports += ports[i].owner != 0;
+        for (i = 0; i < port_limit; i++) arg.ports += ports[i].owner != 0;
         for (i = 0; i < CARIBE_IPC_MAX_MESSAGES; i++) arg.messages += messages[i].used != 0;
         arg.sends = sends;
         arg.receives = receives;
+        arg.queued = port_limit;
+        arg.size = writer_signals;
         arg.limit = __sync_fetch_and_add(&blocks, 0U);
         arg.flags = __sync_fetch_and_add(&wakeups, 0U);
         arg.code = __sync_fetch_and_add(&timeouts, 0U);
@@ -260,7 +292,7 @@ retry:
     if (arg.operation == CARIBE_IPC_ENUM) {
         i = arg.id && arg.id != UINT32_MAX ? (arg.id & 63U) : 0U;
         arg.code = 0;
-        for (; i < CARIBE_IPC_MAX_PORTS; i++) {
+        for (; i < port_limit; i++) {
             if (ports[i].owner && (ports[i].owner == process->pid || ports[i].public_port)) {
                 arg.id = port_id(i);
                 arg.owner = ports[i].owner;
@@ -283,7 +315,7 @@ retry:
             error = IPC_INVAL; goto done;
         }
         if (arg.operation == CARIBE_IPC_FIND) {
-            for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
+            for (i = 0; i < port_limit; i++) {
                 if (ports[i].owner && ports[i].public_port &&
                     !strcmp(ports[i].name, arg.name)) {
                     arg.id = port_id(i);
@@ -309,7 +341,7 @@ retry:
                 dst->bound_sender != process->pid)) { error = IPC_PERM; goto done; }
             reply_sender = dst->owner;
         }
-        for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
+        for (i = 0; i < port_limit; i++) {
             if (!ports[i].owner && ports[i].generation < 0x01ffffffU) {
                 ports[i].generation++;
                 arg.id = port_id(i);
@@ -345,7 +377,7 @@ retry:
             error = IPC_EXIST; break;
         }
         if (arg.operation == CARIBE_IPC_SET_SERVER || arg.code == 1U) {
-            for (i = 0; i < CARIBE_IPC_MAX_PORTS; i++) {
+            for (i = 0; i < port_limit; i++) {
                 if (&ports[i] != port && ports[i].owner && ports[i].public_port &&
                     !strcmp(ports[i].name, port->name)) { error = IPC_EXIST; goto done; }
             }
@@ -378,6 +410,13 @@ retry:
             if (!messages[i].used) { free_slot = i; break; }
         }
         if (port->count == port->limit || free_slot == CARIBE_IPC_MAX_MESSAGES) {
+            if (arg.flags & CARIBE_IPC_WAIT) {
+                if (port->count == port->limit) port->write_interest |= IPC_WAIT_QUEUE;
+                else {
+                    port->write_interest |= IPC_WAIT_POOL;
+                    pool_interest = 1;
+                }
+            }
             sequence = &port->write_sequence;
             goto unavailable;
         }
@@ -432,10 +471,8 @@ retry:
         for (j = 1; j < port->count; j++) port->queue[j-1] = port->queue[j];
         port->count--;
         receives++;
-        for (j = 0; j < CARIBE_IPC_MAX_PORTS; j++) {
-            __sync_add_and_fetch(&ports[j].write_sequence, 1U);
-            thread_wakeup((event_t)&ports[j].write_sequence);
-        }
+        if (port->write_interest) notify_writers(port);
+        pool_available();
         break;
     default: error = IPC_INVAL;
     }

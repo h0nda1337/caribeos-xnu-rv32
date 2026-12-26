@@ -78,3 +78,28 @@ The existing global counters still cover the entire session at logout.
 The PNG gate verifies zero local views before clone, one after clone,
 zero after release while the server retains its view, and eight views
 on ten pages with the gallery alive.
+
+## Multi-client capacity
+
+`native-desktop` is an independent, boot-only option for the Terminal
+profile. The ordinary 32 ports, 112 counting semaphores, 32 area objects
+and 64 views become 56, 192, 56 and 112 respectively. The maximum tables
+are statically reserved even without the option (self-image BSS delta:
+65,376 bytes from ae49939). Payload budgets remain 64 messages of 8192
+bytes and 1024 shared pages. Surface and ordinary address placement rules
+are unchanged. Table capacity is not a promise of contiguous VA space.
+
+The 128-byte requests keep their layouts. IPC STATS reports port capacity
+in `queued` and writer notifications in `size`. Sync STATS reports capacity
+in `units`; global area STATS reports object/view capacities in `id/source`.
+Counting semaphore IDs retain seven index bits by default and use eight
+only in the new profile. Exhausted generations retire instead of wrapping.
+
+Under the IPC lock, a blocked sender registers interest in a full queue
+or the global payload pool before taking its sequence snapshot. A dequeue
+wakes local writers and, only under shared pressure, interested queues.
+Deleting a port still wakes its own readers and writers unconditionally;
+only actually freeing messages needs to signal shared-pool waiters. A
+timeout can leave a conservative hint until the next matching notification.
+No thread pointer is retained. See runtime `testproject.ps1 -Mode limits-check`
+for default regression, blocked senders, depletion, reuse and process exit.

@@ -24,8 +24,10 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-10-13. Counting objects use real XNU scheduler
  * waits and RV32A ordering. This does not implement native user threads.
+ * Modified 2026-12-26: larger metadata tables only with native-desktop.
  */
 #include <machine/native_sync.h>
+#include <machine/bootinfo.h>
 #include <machine/native_thread.h>
 #include <machine/copyio.h>
 #include <machine/cpu_data.h>
@@ -53,11 +55,14 @@ typedef struct {
     uint32_t owner, generation, value, global, holder, sequence;
     char name[64];
 } native_semaphore_t;
-/* The low seven bits contain a one-based slot, zero is invalid. */
-#if CARIBE_SYNC_MAX_OBJECTS > 127U
+/* One-based slots. Preserve the seven-bit default; a boot never changes
+ * handle formats, including while processes fork or replace an image. */
+#if CARIBE_SYNC_MAX_OBJECTS > 127U || CARIBE_SYNC_DESKTOP_OBJECTS > 255U || CARIBE_SYNC_MAX_OBJECTS > CARIBE_SYNC_DESKTOP_OBJECTS
 #error "native semaphore table exceeds the handle namespace"
 #endif
-static native_semaphore_t objects[CARIBE_SYNC_MAX_OBJECTS];
+static uint32_t sync_limit = CARIBE_SYNC_MAX_OBJECTS;
+static uint32_t slot_bits = 7U;
+static native_semaphore_t objects[CARIBE_SYNC_DESKTOP_OBJECTS];
 static decl_simple_lock_data(, sync_lock);
 /* RV32 simple locks are atomic but do not suppress same-hart kernel
    preemption. Never switch to a competing user thread while owning this lock. */
@@ -80,6 +85,10 @@ static void sync_init(void)
     disable_preemption();
     if (__sync_bool_compare_and_swap(&initialized, 0U, 1U)) {
         simple_lock_init(&sync_lock, 0);
+        if (riscv32_boot_arg_has("native-desktop")) {
+            sync_limit = CARIBE_SYNC_DESKTOP_OBJECTS;
+            slot_bits = 8U;
+        }
         __sync_synchronize();
         initialized = 2U;
     } else {
@@ -90,12 +99,12 @@ static void sync_init(void)
 }
 static uint32_t object_id(uint32_t slot)
 {
-    return (objects[slot].generation << 7) | (slot + 1U);
+    return (objects[slot].generation << slot_bits) | (slot + 1U);
 }
 static native_semaphore_t *get_object(uint32_t id)
 {
-    uint32_t slot = id & 127U;
-    if (slot == 0U || slot > CARIBE_SYNC_MAX_OBJECTS) return 0;
+    uint32_t slot = id & ((1U << slot_bits) - 1U);
+    if (slot == 0U || slot > sync_limit) return 0;
     slot--;
     if (objects[slot].owner == 0U || object_id(slot) != id) return 0;
     return &objects[slot];
@@ -116,7 +125,7 @@ void riscv32_native_sync_release_owner(uint32_t pid)
     uint32_t i;
     if (!pid || __sync_fetch_and_add(&initialized, 0U) != 2U) return;
     sync_lock_queue();
-    for (i = 0; i < CARIBE_SYNC_MAX_OBJECTS; i++)
+    for (i = 0; i < sync_limit; i++)
         if (objects[i].owner == pid) delete_locked(&objects[i]);
     sync_unlock_queue();
 }
@@ -179,8 +188,9 @@ retry:
     sync_lock_queue();
     error = 0;
     if (arg.operation == CARIBE_SYNC_STATS) {
+        arg.units = sync_limit;
         arg.live = 0;
-        for (i = 0; i < CARIBE_SYNC_MAX_OBJECTS; i++) arg.live += objects[i].owner != 0;
+        for (i = 0; i < sync_limit; i++) arg.live += objects[i].owner != 0;
         arg.waits = __sync_fetch_and_add(&waits, 0U);
         arg.wakes = __sync_fetch_and_add(&wakes, 0U);
         arg.timeouts = __sync_fetch_and_add(&timeouts, 0U);
@@ -189,10 +199,11 @@ retry:
         goto output;
     }
     if (arg.operation == CARIBE_SYNC_CREATE) {
-        for (i = 0; i < CARIBE_SYNC_MAX_OBJECTS; i++) if (!objects[i].owner) {
+        for (i = 0; i < sync_limit; i++) if (!objects[i].owner) {
             object = &objects[i];
-            object->generation = (object->generation + 1U) & 0xffffffU;
-            if (!object->generation) object->generation = 1U;
+            /* Never wrap a stale id back into validity or set the sign bit. */
+            if (object->generation >= (0x7fffffffU >> slot_bits)) continue;
+            object->generation++;
             arg.id = object_id(i);
             if (riscv32_copyout(&arg, user_arg, sizeof(arg))) { error = SYNC_FAULT; goto done; }
             object->owner = process->pid;

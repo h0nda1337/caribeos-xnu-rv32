@@ -31,6 +31,7 @@
  * Modified 2026-11-29: optional recipient-bound pixel surfaces in a separate arena.
  * Modified 2026-12-26: bind to live IPC channels and isolate surface lifetimes.
  * Modified 2026-12-26: account for each GUI client's live views independently.
+ * Modified 2026-12-26: larger metadata tables only with native-desktop.
  */
 #include <machine/native_area.h>
 #include <machine/bootinfo.h>
@@ -63,8 +64,13 @@ typedef struct {
     pmap_t pmap;
     char name[64];
 } caribe_area_view_t;
-static caribe_area_object_t objects[CARIBE_AREA_MAX_OBJECTS];
-static caribe_area_view_t views[CARIBE_AREA_MAX_VIEWS];
+static uint32_t object_limit = CARIBE_AREA_MAX_OBJECTS;
+static uint32_t view_limit = CARIBE_AREA_MAX_VIEWS;
+#if CARIBE_AREA_DESKTOP_VIEWS > 127U || CARIBE_AREA_MAX_VIEWS > CARIBE_AREA_DESKTOP_VIEWS || CARIBE_AREA_MAX_OBJECTS > CARIBE_AREA_DESKTOP_OBJECTS
+#error "native area table exceeds storage or seven-bit view namespace"
+#endif
+static caribe_area_object_t objects[CARIBE_AREA_DESKTOP_OBJECTS];
+static caribe_area_view_t views[CARIBE_AREA_DESKTOP_VIEWS];
 static uint8_t backing[CARIBE_AREA_POOL_PAGES][4096] __attribute__((aligned(4096)));
 static uint32_t page_used[CARIBE_AREA_POOL_PAGES];
 static decl_simple_lock_data(, area_lock);
@@ -77,6 +83,10 @@ static void area_init(void)
     disable_preemption();
     if (__sync_bool_compare_and_swap(&initialized, 0U, 1U)) {
         simple_lock_init(&area_lock, 0);
+        if (riscv32_boot_arg_has("native-desktop")) {
+            object_limit = CARIBE_AREA_DESKTOP_OBJECTS;
+            view_limit = CARIBE_AREA_DESKTOP_VIEWS;
+        }
         __sync_synchronize();
         initialized = 2U;
     } else {
@@ -107,7 +117,7 @@ static ppnum_t area_ppnum(uint32_t page)
 static caribe_area_view_t *find_view(uint32_t id, uint32_t owner)
 {
     uint32_t i;
-    for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
+    for (i = 0; i < view_limit; i++) {
         if (views[i].owner && views[i].handle == id &&
             (!owner || views[i].owner == owner)) return &views[i];
     }
@@ -145,7 +155,7 @@ void riscv32_native_area_release_owner(uint32_t pid)
     uint32_t i;
     if (!pid || __sync_fetch_and_add(&initialized, 0U) != 2U) return;
     lock_areas();
-    for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++)
+    for (i = 0; i < view_limit; i++)
         if (views[i].owner == pid) delete_view(&views[i]);
     unlock_areas();
 }
@@ -154,7 +164,7 @@ int riscv32_native_area_inherit(uint32_t parent, uint32_t child, pmap_t pmap)
     uint32_t i, j, required = 0, available = 0;
     if (__sync_fetch_and_add(&initialized, 0U) != 2U) return 0;
     lock_areas();
-    for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
+    for (i = 0; i < view_limit; i++) {
         /* A surface is a two-party mapping, not a fork-inheritable area. */
         if (views[i].owner == parent && objects[views[i].object].channel) {
             unlock_areas();
@@ -164,9 +174,9 @@ int riscv32_native_area_inherit(uint32_t parent, uint32_t child, pmap_t pmap)
         available += views[i].owner == 0;
     }
     if (available < required) { unlock_areas(); return AREA_NOSPC; }
-    for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
+    for (i = 0; i < view_limit; i++) {
         if (views[i].owner != parent) continue;
-        for (j = 0; j < CARIBE_AREA_MAX_VIEWS; j++) {
+        for (j = 0; j < view_limit; j++) {
             if (!views[j].owner) {
                 uint32_t generation = views[j].generation;
                 views[j] = views[i];
@@ -189,7 +199,7 @@ int riscv32_native_area_fork_page(uint32_t child, uint32_t vaddr, uint32_t sourc
     int shared = 0;
     if (__sync_fetch_and_add(&initialized, 0U) != 2U) return 0;
     lock_areas();
-    for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
+    for (i = 0; i < view_limit; i++) {
         caribe_area_view_t *view = &views[i];
         if (view->owner == child && vaddr >= view->address &&
             vaddr < view->address + view->size) {
@@ -263,10 +273,10 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     area_init();
     lock_areas();
     if (surface && arg.operation == CARIBE_SURFACE_LOCAL_STATS) {
-        uint8_t seen[CARIBE_AREA_MAX_OBJECTS] = {0};
+        uint8_t seen[CARIBE_AREA_DESKTOP_OBJECTS] = {0};
         arg.views = arg.pages = arg.objects = 0;
         arg.allocations = arg.frees = 0;
-        for (i = 0; i < CARIBE_AREA_MAX_VIEWS; ++i) {
+        for (i = 0; i < view_limit; ++i) {
             view = &views[i];
             if (view->owner != process->pid || view->pmap != process->pmap) continue;
             object = &objects[view->object];
@@ -281,9 +291,11 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         goto output;
     }
     if (arg.operation == CARIBE_AREA_STATS) {
+        arg.id = object_limit;
+        arg.source = view_limit;
         arg.objects = arg.views = arg.pages = 0;
-        for (i = 0; i < CARIBE_AREA_MAX_OBJECTS; i++) arg.objects += objects[i].references != 0;
-        for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) arg.views += views[i].owner != 0;
+        for (i = 0; i < object_limit; i++) arg.objects += objects[i].references != 0;
+        for (i = 0; i < view_limit; i++) arg.views += views[i].owner != 0;
         for (i = 0; i < CARIBE_AREA_POOL_PAGES; i++) arg.pages += page_used[i] != 0;
         arg.allocations = allocations;
         arg.frees = frees;
@@ -309,7 +321,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         error = AREA_INVAL; goto done;
     }
     source = 0;
-    object_slot = CARIBE_AREA_MAX_OBJECTS;
+    object_slot = object_limit;
     if (!creating) {
         source = find_view(arg.source, process->pid);
         if (!source) source = find_view(arg.source, 0);
@@ -326,18 +338,18 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     } else {
         if (!arg.size || arg.size > CARIBE_AREA_MAX_PAGES * 4096U) { error = AREA_INVAL; goto done; }
         arg.size = (arg.size + 4095U) & ~4095U;
-        for (i = 0; i < CARIBE_AREA_MAX_OBJECTS; i++) {
+        for (i = 0; i < object_limit; i++) {
             if (!objects[i].count) { object_slot = i; break; }
         }
-        if (object_slot == CARIBE_AREA_MAX_OBJECTS) { error = AREA_NOSPC; goto done; }
+        if (object_slot == object_limit) { error = AREA_NOSPC; goto done; }
         available = 0;
         for (i = 0; i < CARIBE_AREA_POOL_PAGES; i++) available += !page_used[i];
         if (available < arg.size / 4096U) { error = AREA_NOMEM; goto done; }
     }
-    for (slot = 0; slot < CARIBE_AREA_MAX_VIEWS; slot++) {
+    for (slot = 0; slot < view_limit; slot++) {
         if (!views[slot].owner && views[slot].generation < 0x00ffffffU) break;
     }
-    if (slot == CARIBE_AREA_MAX_VIEWS) { error = AREA_NOSPC; goto done; }
+    if (slot == view_limit) { error = AREA_NOSPC; goto done; }
     error = choose_address(process->pmap, &arg, surface);
     if (error) goto done;
     object = &objects[object_slot];
