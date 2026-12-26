@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * This file was created as part of the experimental CaribeOS RV32IMACSU
  * port of Apple XNU 2050.48.11 on 2026-07-14.
+ * 2026-12-26: select pending signals under a temporary descriptor wait mask.
  */
 
 #line 1
@@ -404,6 +405,13 @@ riscv32_linux_signal_stop_current(riscv32_linux_process_t *process,
 boolean_t
 riscv32_linux_signal_deliver_pending(riscv_saved_state_t *state)
 {
+	return riscv32_linux_signal_deliver_masked(state, NULL);
+}
+
+boolean_t
+riscv32_linux_signal_deliver_masked(riscv_saved_state_t *state,
+    const uint8_t *wait_mask)
+{
 	riscv32_linux_process_t *process = riscv32_linux_process_current();
 	uint8_t frame[RISCV32_LINUX_SIGNAL_FRAME_SIZE]
 	    __attribute__((aligned(16)));
@@ -443,14 +451,14 @@ riscv32_linux_signal_deliver_pending(riscv_saved_state_t *state)
 		simple_unlock(&process->lock);
 		return FALSE;
 	}
+	const uint8_t *selection = wait_mask ? wait_mask : process->personality.signal_mask;
 	for (i = 1U; i <= RISCV32_LINUX_SIGNAL_MAX; i++) {
 		uint32_t candidate_index = (i - 1U) / 8U;
 		uint32_t candidate_bit = 1U << ((i - 1U) % 8U);
 
 		if ((process->personality.pending_signals[candidate_index] &
 		    candidate_bit) == 0U ||
-		    (process->personality.signal_mask[candidate_index] &
-		    candidate_bit) != 0U) {
+		    (selection[candidate_index] & candidate_bit) != 0U) {
 			continue;
 		}
 		handler = riscv32_linux_signal_handler_locked(process, i);
@@ -547,6 +555,10 @@ riscv32_linux_signal_deliver_pending(riscv_saved_state_t *state)
 		}
 		return riscv32_linux_signal_deliver_pending(state);
 	}
+	/* old_mask is the pre-wait mask for rt_sigreturn. Only selection
+	 * and the handler itself run under the temporary wait mask. */
+	if (wait_mask)
+		memcpy(process->personality.signal_mask, wait_mask, sizeof(old_mask));
 	for (i = 0U; i < sizeof(action_mask); i++) {
 		process->personality.signal_mask[i] |= action_mask[i];
 	}

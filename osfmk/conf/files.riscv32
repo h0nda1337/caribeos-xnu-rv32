@@ -21,6 +21,7 @@ osfmk/riscv32/linux_process.c	standard
 osfmk/riscv32/linux_signal.c	standard
 osfmk/riscv32/linux_syscall.c	standard
 osfmk/riscv32/io_wait.c		standard
+osfmk/riscv32/io_events.c	standard
 osfmk/riscv32/unix_socket.c	standard
 osfmk/riscv32/tty.c		standard
 osfmk/riscv32/pty.c		standard

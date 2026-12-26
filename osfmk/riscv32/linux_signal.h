@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * This file was created as part of the experimental CaribeOS RV32IMACSU
  * port of Apple XNU 2050.48.11 on 2026-07-14.
+ * 2026-12-26: select pending signals under a temporary descriptor wait mask.
  */
 
 #line 1
@@ -51,6 +52,8 @@ typedef struct riscv32_linux_signal_stats {
 boolean_t riscv32_linux_signal_handle_user_exception(
     riscv_saved_state_t *state);
 boolean_t riscv32_linux_signal_deliver_pending(riscv_saved_state_t *state);
+boolean_t riscv32_linux_signal_deliver_masked(riscv_saved_state_t *state,
+    const uint8_t *wait_mask);
 boolean_t riscv32_linux_signal_rt_sigreturn(riscv_saved_state_t *state);
 boolean_t riscv32_linux_signal_queue(riscv32_linux_process_t *process,
     uint32_t signal, uint32_t sender_pid, uint32_t sender_uid,
