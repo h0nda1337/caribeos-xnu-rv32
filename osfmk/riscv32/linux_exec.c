@@ -117,7 +117,8 @@ extern kern_return_t thread_create(task_t task, thread_t *new_thread);
 #define RISCV32_LINUX_GATE14_STAGE_GETCPU 0x08U
 #define RISCV32_LINUX_GATE14_STAGE_EXIT	0x10U
 #define RISCV32_LINUX_GATE14_STAGE_COMPLETE 0x1fU
-#define RISCV32_LINUX_EXEC_ARENA_SLOTS	4U
+/* Eight shared 2 MiB image banks, not four permanent ELF/PT_INTERP pairs. */
+#define RISCV32_LINUX_EXEC_ARENA_SLOTS	8U
 #define RISCV32_LINUX_EXEC_ENOENT	2U
 #define RISCV32_LINUX_EXEC_E2BIG	7U
 #define RISCV32_LINUX_EXEC_ENOEXEC	8U
@@ -286,17 +287,15 @@ static uint8_t riscv32_linux_exec_arena_pages
     [RISCV32_LINUX_EXEC_ARENA_SLOTS][RISCV32_LINUX_UMODE_MAX_PAGES]
     [RISCV32_LINUX_EXEC_PAGE_SIZE]
     __attribute__((aligned(RISCV32_LINUX_EXEC_PAGE_SIZE)));
-static uint8_t riscv32_linux_exec_arena_interp_pages
-    [RISCV32_LINUX_EXEC_ARENA_SLOTS][RISCV32_LINUX_UMODE_MAX_PAGES]
-    [RISCV32_LINUX_EXEC_PAGE_SIZE]
-    __attribute__((aligned(RISCV32_LINUX_EXEC_PAGE_SIZE)));
 static uint8_t riscv32_linux_exec_arena_stacks
     [RISCV32_LINUX_EXEC_ARENA_SLOTS][RISCV32_LINUX_STACK_SIZE]
     __attribute__((aligned(RISCV32_LINUX_EXEC_PAGE_SIZE)));
-static uint8_t
-    riscv32_linux_exec_arena_used[RISCV32_LINUX_EXEC_ARENA_SLOTS];
-static uint32_t
-    riscv32_linux_exec_arena_owner[RISCV32_LINUX_EXEC_ARENA_SLOTS];
+enum { EXEC_BANK_FREE, EXEC_BANK_MAIN, EXEC_BANK_INTERP };
+static struct {
+	uint32_t kind;
+	uint32_t owner;
+	uint32_t partner;
+} riscv32_exec_banks[RISCV32_LINUX_EXEC_ARENA_SLOTS];
 static volatile uint32_t riscv32_linux_exec_arena_init_state;
 static decl_simple_lock_data(, riscv32_linux_exec_arena_lock)
 static riscv32_linux_exec_arena_stats_t riscv32_linux_exec_arena_stats;
@@ -1113,10 +1112,7 @@ riscv32_linux_exec_arena_init(void)
 	if (__sync_bool_compare_and_swap(&riscv32_linux_exec_arena_init_state,
 	    0U, 1U)) {
 		simple_lock_init(&riscv32_linux_exec_arena_lock, 0);
-		memset(riscv32_linux_exec_arena_used, 0,
-		    sizeof(riscv32_linux_exec_arena_used));
-		memset(riscv32_linux_exec_arena_owner, 0,
-		    sizeof(riscv32_linux_exec_arena_owner));
+		memset(riscv32_exec_banks, 0, sizeof(riscv32_exec_banks));
 		memset(&riscv32_linux_exec_arena_stats, 0,
 		    sizeof(riscv32_linux_exec_arena_stats));
 		memset(&riscv32_linux_exec_transaction_stats, 0,
@@ -1135,14 +1131,16 @@ riscv32_linux_exec_arena_init(void)
 
 static boolean_t
 riscv32_linux_exec_arena_reserve(riscv32_linux_process_t *process,
-    uint32_t *slot_out, uint32_t *old_arena_id_out)
+    boolean_t needs_interp, uint32_t *slot_out, uint32_t *interp_slot_out,
+    uint32_t *old_arena_id_out)
 {
 	uint32_t arena_id;
 	uint32_t slot;
+	uint32_t interp = RISCV32_LINUX_EXEC_ARENA_SLOTS;
 
 	if (process == (riscv32_linux_process_t *)0 ||
 	    process->magic != RISCV32_LINUX_PROCESS_MAGIC ||
-	    slot_out == (uint32_t *)0 || old_arena_id_out == (uint32_t *)0) {
+	    slot_out == NULL || interp_slot_out == NULL || old_arena_id_out == NULL) {
 		return FALSE;
 	}
 	riscv32_linux_exec_arena_init();
@@ -1155,8 +1153,8 @@ riscv32_linux_exec_arena_reserve(riscv32_linux_process_t *process,
 			panic("riscv32: invalid process exec arena id=%u", arena_id);
 		}
 		simple_lock(&riscv32_linux_exec_arena_lock);
-		if (riscv32_linux_exec_arena_used[slot] != 1U ||
-		    riscv32_linux_exec_arena_owner[slot] != process->pid) {
+		if (riscv32_exec_banks[slot].kind != EXEC_BANK_MAIN ||
+		    riscv32_exec_banks[slot].owner != process->pid) {
 			simple_unlock(&riscv32_linux_exec_arena_lock);
 			panic("riscv32: exec arena ownership mismatch pid=%u",
 			    process->pid);
@@ -1166,7 +1164,7 @@ riscv32_linux_exec_arena_reserve(riscv32_linux_process_t *process,
 
 	simple_lock(&riscv32_linux_exec_arena_lock);
 	for (slot = 0U; slot < RISCV32_LINUX_EXEC_ARENA_SLOTS; slot++) {
-		if (riscv32_linux_exec_arena_used[slot] == 0U) {
+		if (riscv32_exec_banks[slot].kind == EXEC_BANK_FREE) {
 			break;
 		}
 	}
@@ -1174,8 +1172,25 @@ riscv32_linux_exec_arena_reserve(riscv32_linux_process_t *process,
 		simple_unlock(&riscv32_linux_exec_arena_lock);
 		return FALSE;
 	}
-	riscv32_linux_exec_arena_used[slot] = 1U;
-	riscv32_linux_exec_arena_owner[slot] = process->pid;
+	/* Reserve both or neither. The previous image stays live until commit. */
+	if (needs_interp) {
+		for (interp = slot + 1U; interp < RISCV32_LINUX_EXEC_ARENA_SLOTS;
+		    interp++) {
+			if (riscv32_exec_banks[interp].kind == EXEC_BANK_FREE) {
+				break;
+			}
+		}
+		if (interp == RISCV32_LINUX_EXEC_ARENA_SLOTS) {
+			simple_unlock(&riscv32_linux_exec_arena_lock);
+			return FALSE;
+		}
+		riscv32_exec_banks[interp].kind = EXEC_BANK_INTERP;
+		riscv32_exec_banks[interp].owner = process->pid;
+		riscv32_exec_banks[interp].partner = slot;
+	}
+	riscv32_exec_banks[slot].kind = EXEC_BANK_MAIN;
+	riscv32_exec_banks[slot].owner = process->pid;
+	riscv32_exec_banks[slot].partner = interp;
 	riscv32_linux_exec_arena_stats.in_use++;
 	riscv32_linux_exec_arena_stats.total_allocations++;
 	if (riscv32_linux_exec_arena_stats.in_use >
@@ -1185,6 +1200,7 @@ riscv32_linux_exec_arena_reserve(riscv32_linux_process_t *process,
 	}
 	simple_unlock(&riscv32_linux_exec_arena_lock);
 	*slot_out = slot;
+	*interp_slot_out = interp;
 	*old_arena_id_out = arena_id;
 	return TRUE;
 }
@@ -1193,6 +1209,7 @@ static void
 riscv32_linux_exec_arena_release_id(uint32_t owner_pid, uint32_t arena_id)
 {
 	uint32_t slot;
+	uint32_t interp;
 
 	if (arena_id == 0U) {
 		return;
@@ -1201,15 +1218,26 @@ riscv32_linux_exec_arena_release_id(uint32_t owner_pid, uint32_t arena_id)
 	riscv32_linux_exec_arena_init();
 	simple_lock(&riscv32_linux_exec_arena_lock);
 	if (slot >= RISCV32_LINUX_EXEC_ARENA_SLOTS ||
-	    riscv32_linux_exec_arena_used[slot] != 1U ||
-	    riscv32_linux_exec_arena_owner[slot] != owner_pid ||
+	    riscv32_exec_banks[slot].kind != EXEC_BANK_MAIN ||
+	    riscv32_exec_banks[slot].owner != owner_pid ||
 	    riscv32_linux_exec_arena_stats.in_use == 0U) {
 		simple_unlock(&riscv32_linux_exec_arena_lock);
 		panic("riscv32: invalid exec arena release pid=%u id=%u",
 		    owner_pid, arena_id);
 	}
-	riscv32_linux_exec_arena_used[slot] = 0U;
-	riscv32_linux_exec_arena_owner[slot] = 0U;
+	interp = riscv32_exec_banks[slot].partner;
+	if (interp != RISCV32_LINUX_EXEC_ARENA_SLOTS) {
+		if (interp >= RISCV32_LINUX_EXEC_ARENA_SLOTS ||
+		    riscv32_exec_banks[interp].kind != EXEC_BANK_INTERP ||
+		    riscv32_exec_banks[interp].owner != owner_pid ||
+		    riscv32_exec_banks[interp].partner != slot) {
+			simple_unlock(&riscv32_linux_exec_arena_lock);
+			panic("riscv32: invalid interpreter bank pid=%u id=%u",
+			    owner_pid, arena_id);
+		}
+		memset(&riscv32_exec_banks[interp], 0, sizeof(riscv32_exec_banks[interp]));
+	}
+	memset(&riscv32_exec_banks[slot], 0, sizeof(riscv32_exec_banks[slot]));
 	riscv32_linux_exec_arena_stats.in_use--;
 	riscv32_linux_exec_arena_stats.total_frees++;
 	simple_unlock(&riscv32_linux_exec_arena_lock);
@@ -5593,6 +5621,7 @@ riscv32_linux_exec_replace_from_initrd(const char *path,
 	uint32_t stack_sp;
 	uint32_t sstatus;
 	uint32_t arena_slot;
+	uint32_t interp_slot;
 	uint32_t old_arena_id;
 	uint32_t old_backing_pages;
 	uint32_t old_pc;
@@ -5645,8 +5674,8 @@ riscv32_linux_exec_replace_from_initrd(const char *path,
 	}
 	old_pmap = process->pmap;
 	old_pc = state->exception.sepc;
-	if (!riscv32_linux_exec_arena_reserve(process, &arena_slot,
-	    &old_arena_id)) {
+	if (!riscv32_linux_exec_arena_reserve(process, image.has_interpreter,
+	    &arena_slot, &interp_slot, &old_arena_id)) {
 		return RISCV32_LINUX_EXEC_EAGAIN;
 	}
 	if (!riscv32_linux_exec_load_static_into(&image, loaded_image,
@@ -5689,7 +5718,7 @@ riscv32_linux_exec_replace_from_initrd(const char *path,
 		    interp_image.has_interpreter ||
 		    !riscv32_linux_exec_load_static_into(&interp_image,
 		    interp_loaded_image,
-		    riscv32_linux_exec_arena_interp_pages[arena_slot],
+		    riscv32_linux_exec_arena_pages[interp_slot],
 		    RISCV32_LINUX_UMODE_MAX_PAGES) ||
 		    !riscv32_linux_exec_map_loaded(candidate_pmap,
 		    interp_loaded_image)) {

@@ -67,6 +67,21 @@ liberar pmap/map/arena anterior
 Un fallo previo al commit conserva la imagen vieja. Gate 6 verifica 1,000
 commits fork-exec-exit-wait y un rollback deliberado.
 
+En la rama de escritorio, ocho bancos de imagen de 2 MiB comparten los
+16 MiB que antes se dividian entre cuatro pares fijos. Un ELF estatico
+ocupa un banco y uno con PT_INTERP reserva dos en la misma seccion
+critica. Si no caben ambos, la llamada devuelve EAGAIN sin ocupar ninguno.
+El identificador del proceso sigue apuntando al banco principal y los
+contadores de arenas cuentan imagenes, no bancos. Cada banco puede ser
+principal y tiene su propia pila de 128 KiB (+512 KiB de BSS en total).
+El proceso anterior retiene sus bancos hasta el commit.
+
+La prueba RV32 `/tests/exec-banks` del perfil `desktop-check` mantiene
+cinco hijos con pipes junto a init, Bash y el propio controlador. Comprueba
+la reserva atomica con un solo banco libre, el rechazo sin espacio,
+cuatro rollbacks por interprete inexistente, cuatro ejecuciones reales de
+`ld-caribe` y la recuperacion de los ocho bancos antes de iniciar la GUI.
+
 ## Exit
 
 `exit` y `exit_group` comparten la ruta actual de proceso de un thread:
