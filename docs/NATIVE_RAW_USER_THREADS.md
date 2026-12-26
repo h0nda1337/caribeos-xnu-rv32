@@ -50,3 +50,19 @@ exit asserts zero queued references before releasing VM. Shared/PI/bitset/
 requeue futex operations remain ENOSYS, not success stubs. This exception to
 the raw syscall boundary does not enable pthread, clear-tid or threaded TLS.
 See the companion [private futex gates](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_PRIVATE_FUTEX.md).
+
+## Concurrent GUI clients
+
+THREAD_STATS retains the global live count and heap totals. Bit 1 of
+HEAP_FEATURE indicates two additional owner-only results: reserved[0]
+counts unreaped native workers (including suspended ones) and reserved[1]
+sums their active allocator scopes. Both are sampled with the thread
+queue lock held. These words still have to be zero on input; THREAD_CLOCK
+keeps its own timestamp layout. Bit 0 still controls heap availability.
+
+This lets each process switch its own musl allocator into locking mode
+before launching its first worker even when AppServer is already running.
+It does not grant the caller control of another client's workers. Creating
+a worker with its controller's TLS pointer remains forbidden. The matching
+runtime tests exercise that rejection, policy changes during suspension,
+concurrent allocator activity, deferred cancellation and owner teardown.

@@ -26,6 +26,7 @@
  * Modified 2026-10-14: optional allocator scopes, deferred cancellation and
  * whole-process abort after a critical allocator fault; default profiles unchanged.
  * Modified 2026-12-26: exclude shared surfaces from worker stacks and TLS.
+ * Modified 2026-12-26: report per-process workers and active allocator scopes.
  */
 #include <machine/native_thread.h>
 #include <machine/bootinfo.h>
@@ -489,18 +490,25 @@ int riscv32_native_thread_ioctl(uint32_t request, uint32_t user_arg)
     else if (arg.operation == CARIBE_THREAD_STATS) {
         nt_lock_queue();
         arg.live = 0;
-        for (i = 0; i < CARIBE_THREAD_MAX; i++) arg.live += objects[i].owner != 0;
+        for (i = 0; i < CARIBE_THREAD_MAX; i++) {
+            if (!objects[i].owner) continue;
+            ++arg.live;
+            arg.reserved[CARIBE_THREAD_HEAP_ACTIVE] += objects[i].heap_depth;
+            if (objects[i].owner == process) {
+                ++arg.reserved[CARIBE_THREAD_LOCAL_LIVE];
+                arg.reserved[CARIBE_THREAD_LOCAL_HEAP_ACTIVE] += objects[i].heap_depth;
+            }
+        }
         arg.created = created; arg.reaped = reaped; arg.entered = entered; arg.exited = exited;
         arg.cancelled = cancelled; arg.faults = faults;
         arg.waits = __sync_fetch_and_add(&waits, 0U); arg.preemptions = __sync_fetch_and_add(&preemptions, 0U);
         arg.reserved[CARIBE_THREAD_SLEEP_WAITS] = __sync_fetch_and_add(&sleep_waits, 0U);
-        arg.reserved[CARIBE_THREAD_HEAP_FEATURE] = riscv32_native_heap_enabled() ? CARIBE_THREAD_HEAP_ENABLED : 0U;
+        arg.reserved[CARIBE_THREAD_HEAP_FEATURE] = CARIBE_THREAD_HAS_LOCAL_STATS |
+            (riscv32_native_heap_enabled() ? CARIBE_THREAD_HEAP_ENABLED : 0U);
         arg.reserved[CARIBE_THREAD_HEAP_ENTERS] = heap_enters;
         arg.reserved[CARIBE_THREAD_HEAP_LEAVES] = heap_leaves;
         arg.reserved[CARIBE_THREAD_HEAP_DEFERRED] = heap_deferred;
         arg.reserved[CARIBE_THREAD_HEAP_ABORTED] = heap_aborted;
-        for (i = 0; i < CARIBE_THREAD_MAX; i++)
-            if (objects[i].owner) arg.reserved[CARIBE_THREAD_HEAP_ACTIVE] += objects[i].heap_depth;
         nt_unlock_queue();
         arg.reserved[CARIBE_THREAD_HEAP_WAITERS] = riscv32_native_futex_owner_waiters(process->pmap);
     } else {
