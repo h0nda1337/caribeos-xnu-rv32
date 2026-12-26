@@ -30,6 +30,7 @@
  * Modified 2026-12-26: opt-in surface ECALL with one-shot channel binding.
  * Modified 2026-12-26: expose per-image pixel mapping counts.
  * Modified 2026-12-26: report opt-in desktop table limits in STATS.
+ * Modified 2026-12-26: kernel-only interfaces for anonymous files.
  */
 #ifndef CARIBE_NATIVE_AREA_H
 #define CARIBE_NATIVE_AREA_H
@@ -73,5 +74,17 @@ int riscv32_native_area_inherit(uint32_t parent, uint32_t child, struct pmap *pm
 int riscv32_native_area_fork_page(uint32_t child, uint32_t vaddr, uint32_t source_page);
 int riscv32_native_area_reserved(uint32_t address, uint32_t size);
 int riscv32_surface_range(uint32_t address, uint32_t size);
+/* Anonymous files use the same physical pool, but have no public area ID. */
+int riscv32_memfd_create(uint32_t sealing, uint32_t *key);
+void riscv32_memfd_close(uint32_t key);
+int riscv32_memfd_truncate(uint32_t key, uint32_t bytes);
+int riscv32_memfd_seal(uint32_t key, uint32_t flags);
+int riscv32_memfd_info(uint32_t key, uint32_t *size, uint32_t *seals);
+int riscv32_memfd_map(uint32_t key, uint32_t first, uint32_t size,
+    uint32_t prot, uint32_t *addr);
+int riscv32_memfd_unmap(uint32_t addr, uint32_t size);
+int riscv32_memfd_io(uint32_t key, uint32_t offset, uint32_t address,
+    uint32_t length, int writing, uint32_t *done);
+void riscv32_memfd_usage(uint32_t *files, uint32_t *mapped, uint32_t *pages);
 #endif
 #endif
