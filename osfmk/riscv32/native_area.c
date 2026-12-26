@@ -28,12 +28,18 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created for native Syllable shared areas on XNU RV32, 2026-10-12.
  * Bounded wired shared objects and independently protected Sv32 views.
+ * Modified 2026-11-29: optional recipient-bound pixel surfaces in a separate arena.
+ * Modified 2026-12-26: bind to live IPC channels and isolate surface lifetimes.
  */
 #include <machine/native_area.h>
+#include <machine/bootinfo.h>
 #include <machine/copyio.h>
 #include <machine/linux_process.h>
+#include <machine/native_ipc.h>
+#include <machine/native_thread.h>
 #include <machine/pmap.h>
 #include <kern/misc_protos.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <vm/pmap.h>
 #include <string.h>
@@ -46,8 +52,9 @@
 #define AREA_INVAL 22
 #define AREA_NOTTY 25
 #define AREA_NOSPC 28
+#define AREA_NOTSUP 95
 typedef struct {
-    uint32_t count, references;
+    uint32_t count, references, channel, creator, recipient;
     uint32_t pages[CARIBE_AREA_MAX_PAGES];
 } caribe_area_object_t;
 typedef struct {
@@ -66,6 +73,7 @@ static uint32_t allocations, frees;
 static void area_init(void)
 {
     if (__sync_fetch_and_add(&initialized, 0U) == 2U) return;
+    disable_preemption();
     if (__sync_bool_compare_and_swap(&initialized, 0U, 1U)) {
         simple_lock_init(&area_lock, 0);
         __sync_synchronize();
@@ -74,6 +82,17 @@ static void area_init(void)
         while (__sync_fetch_and_add(&initialized, 0U) != 2U)
             __asm__ volatile("nop");
     }
+    enable_preemption();
+}
+static void lock_areas(void)
+{
+    disable_preemption();
+    simple_lock(&area_lock);
+}
+static void unlock_areas(void)
+{
+    simple_unlock(&area_lock);
+    enable_preemption();
 }
 int riscv32_native_area_reserved(uint32_t address, uint32_t size)
 {
@@ -124,21 +143,26 @@ void riscv32_native_area_release_owner(uint32_t pid)
 {
     uint32_t i;
     if (!pid || __sync_fetch_and_add(&initialized, 0U) != 2U) return;
-    simple_lock(&area_lock);
+    lock_areas();
     for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++)
         if (views[i].owner == pid) delete_view(&views[i]);
-    simple_unlock(&area_lock);
+    unlock_areas();
 }
 int riscv32_native_area_inherit(uint32_t parent, uint32_t child, pmap_t pmap)
 {
     uint32_t i, j, required = 0, available = 0;
     if (__sync_fetch_and_add(&initialized, 0U) != 2U) return 0;
-    simple_lock(&area_lock);
+    lock_areas();
     for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
+        /* A surface is a two-party mapping, not a fork-inheritable area. */
+        if (views[i].owner == parent && objects[views[i].object].channel) {
+            unlock_areas();
+            return AREA_PERM;
+        }
         required += views[i].owner == parent;
         available += views[i].owner == 0;
     }
-    if (available < required) { simple_unlock(&area_lock); return AREA_NOSPC; }
+    if (available < required) { unlock_areas(); return AREA_NOSPC; }
     for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
         if (views[i].owner != parent) continue;
         for (j = 0; j < CARIBE_AREA_MAX_VIEWS; j++) {
@@ -155,7 +179,7 @@ int riscv32_native_area_inherit(uint32_t parent, uint32_t child, pmap_t pmap)
         }
     }
     __sync_synchronize();
-    simple_unlock(&area_lock);
+    unlock_areas();
     return 0;
 }
 int riscv32_native_area_fork_page(uint32_t child, uint32_t vaddr, uint32_t source_page)
@@ -163,7 +187,7 @@ int riscv32_native_area_fork_page(uint32_t child, uint32_t vaddr, uint32_t sourc
     uint32_t i;
     int shared = 0;
     if (__sync_fetch_and_add(&initialized, 0U) != 2U) return 0;
-    simple_lock(&area_lock);
+    lock_areas();
     for (i = 0; i < CARIBE_AREA_MAX_VIEWS; i++) {
         caribe_area_view_t *view = &views[i];
         if (view->owner == child && vaddr >= view->address &&
@@ -174,7 +198,7 @@ int riscv32_native_area_fork_page(uint32_t child, uint32_t vaddr, uint32_t sourc
             break;
         }
     }
-    simple_unlock(&area_lock);
+    unlock_areas();
     return shared;
 }
 static int range_free(pmap_t pmap, uint32_t address, uint32_t size)
@@ -184,16 +208,22 @@ static int range_free(pmap_t pmap, uint32_t address, uint32_t size)
         if (pmap_extract(pmap, va)) return 0;
     return 1;
 }
-static int choose_address(pmap_t pmap, struct caribe_area_request *arg)
+int riscv32_surface_range(uint32_t address, uint32_t size)
 {
-    uint32_t address;
+    return size && address < CARIBE_AREA_END && (uint64_t)address + size > CARIBE_SURFACE_BASE &&
+        riscv32_boot_arg_has("native-surfaces");
+}
+static int choose_address(pmap_t pmap, struct caribe_area_request *arg, int surface)
+{
+    uint32_t address, base = surface ? CARIBE_SURFACE_BASE : CARIBE_AREA_BASE;
+    uint32_t end = !surface && riscv32_boot_arg_has("native-surfaces") ? CARIBE_SURFACE_BASE : CARIBE_AREA_END;
     if (arg->policy == CARIBE_AREA_EXACT) {
-        if ((arg->address & 4095U) || arg->address < CARIBE_AREA_BASE ||
-            (uint64_t)arg->address + arg->size > CARIBE_AREA_END) return AREA_INVAL;
+        if ((arg->address & 4095U) || arg->address < base ||
+            (uint64_t)arg->address + arg->size > end) return AREA_INVAL;
         return range_free(pmap, arg->address, arg->size) ? 0 : AREA_EXIST;
     }
     if (arg->policy) return AREA_INVAL;
-    for (address = CARIBE_AREA_BASE; address < CARIBE_AREA_END; address += CARIBE_AREA_SLOT_SIZE) {
+    for (address = base; address < end; address += CARIBE_AREA_SLOT_SIZE) {
         if (range_free(pmap, address, arg->size)) { arg->address = address; return 0; }
     }
     return AREA_NOMEM;
@@ -205,13 +235,27 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     caribe_area_view_t *view, *source;
     caribe_area_object_t *object;
     uint32_t i, j, slot, object_slot, needed, available;
-    int error = 0, creating;
-    if (request != CARIBE_AREA_CALL) return AREA_NOTTY;
+    int error = 0, creating, surface = request == CARIBE_SURFACE_ECALL;
+    uint32_t creator = 0, recipient = 0, channel = 0;
+    if (surface && !riscv32_boot_arg_has("native-surfaces")) return AREA_NOTSUP;
+    if (!surface && request != CARIBE_AREA_CALL) return AREA_NOTTY;
     if (!process || process->pmap == PMAP_NULL) return AREA_PERM;
+    if (surface && (process->affinity_cpu != 0U ||
+        (riscv32_native_thread_current() && !riscv32_native_thread_cpu_allowed()))) return AREA_PERM;
     if (riscv32_copyin(user_arg, &arg, sizeof(arg))) return AREA_FAULT;
     if (arg.abi != CARIBE_AREA_ABI || arg.reserved[0] || arg.reserved[1] || arg.reserved[2]) return AREA_INVAL;
+    if (surface) {
+        if (arg.policy || arg.address) return AREA_INVAL;
+        if (arg.operation == CARIBE_AREA_CREATE || arg.operation == CARIBE_AREA_CLONE) {
+            if (!arg.size || arg.size > CARIBE_SURFACE_MAX_BYTES || (arg.size & 4095U) ||
+                arg.protection != (VM_PROT_READ | VM_PROT_WRITE)) return AREA_INVAL;
+            channel = arg.id;
+            if (!riscv32_native_ipc_surface_peers(channel, &creator, &recipient) ||
+                process->pid != (arg.operation == CARIBE_AREA_CREATE ? creator : recipient)) return AREA_PERM;
+        } else if (arg.operation != CARIBE_AREA_DELETE && arg.operation != CARIBE_AREA_STATS) return AREA_INVAL;
+    }
     area_init();
-    simple_lock(&area_lock);
+    lock_areas();
     if (arg.operation == CARIBE_AREA_STATS) {
         arg.objects = arg.views = arg.pages = 0;
         for (i = 0; i < CARIBE_AREA_MAX_OBJECTS; i++) arg.objects += objects[i].references != 0;
@@ -224,6 +268,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     if (arg.operation == CARIBE_AREA_INFO || arg.operation == CARIBE_AREA_DELETE) {
         view = find_view(arg.id, process->pid);
         if (!view) { error = find_view(arg.id, 0) ? AREA_PERM : AREA_NOENT; goto done; }
+        if (surface != !!objects[view->object].channel) { error = AREA_PERM; goto done; }
         if (arg.operation == CARIBE_AREA_DELETE) { delete_view(view); goto done; }
         arg.address = view->address;
         arg.size = view->size;
@@ -245,6 +290,12 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         source = find_view(arg.source, process->pid);
         if (!source) source = find_view(arg.source, 0);
         if (!source) { error = AREA_NOENT; goto done; }
+        object = &objects[source->object];
+        if (object->channel != channel || (surface &&
+            (object->creator != source->owner || object->creator != creator ||
+             object->recipient != process->pid || source->size != arg.size))) {
+            error = AREA_PERM; goto done;
+        }
         if (arg.protection & ~source->protection) { error = AREA_PERM; goto done; }
         arg.size = source->size;
         object_slot = source->object;
@@ -263,7 +314,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         if (!views[slot].owner && views[slot].generation < 0x00ffffffU) break;
     }
     if (slot == CARIBE_AREA_MAX_VIEWS) { error = AREA_NOSPC; goto done; }
-    error = choose_address(process->pmap, &arg);
+    error = choose_address(process->pmap, &arg, surface);
     if (error) goto done;
     object = &objects[object_slot];
     needed = arg.size / 4096U;
@@ -276,6 +327,9 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
             allocations++;
         }
         object->count = needed;
+        object->channel = channel;
+        object->creator = creator;
+        object->recipient = recipient;
     }
     for (i = 0; i < needed; i++) {
         uint32_t address = arg.address + i * 4096U;
@@ -291,6 +345,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     arg.id = (view->generation << 7) | (slot + 1U);
     if (riscv32_copyout(&arg, user_arg, sizeof(arg))) { error = AREA_FAULT; goto rollback; }
     view->handle = arg.id;
+    if (surface && !creating) object->recipient = 0; /* Consume only after successful copyout. */
     view->owner = process->pid;
     view->pmap = process->pmap;
     view->object = object_slot;
@@ -308,6 +363,6 @@ rollback:
 output:
     error = riscv32_copyout(&arg, user_arg, sizeof(arg)) ? AREA_FAULT : 0;
 done:
-    simple_unlock(&area_lock);
+    unlock_areas();
     return error;
 }

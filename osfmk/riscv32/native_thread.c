@@ -25,9 +25,11 @@
  * no expansion of worker Linux syscall or thread-control permissions.
  * Modified 2026-10-14: optional allocator scopes, deferred cancellation and
  * whole-process abort after a critical allocator fault; default profiles unchanged.
+ * Modified 2026-12-26: exclude shared surfaces from worker stacks and TLS.
  */
 #include <machine/native_thread.h>
 #include <machine/bootinfo.h>
+#include <machine/native_area.h>
 #include <machine/copyio.h>
 #include <machine/cpu_data.h>
 #include <machine/linux_process.h>
@@ -365,6 +367,8 @@ static int nt_create(riscv32_linux_process_t *process, struct caribe_thread_requ
         !riscv32_pmap_user_range_accessible(process->pmap, arg->stack_base, arg->stack_size, TRUE) ||
         (arg->tp & 15U) || !riscv32_pmap_user_range_accessible(process->pmap, arg->tp, 16U, TRUE)) return NT_INVAL;
     end = arg->stack_base + arg->stack_size;
+    if (riscv32_surface_range(arg->stack_base,arg->stack_size) || riscv32_surface_range(arg->tp,16))
+        return NT_INVAL;
     if (arg->tp == current_thread()->machine.user_tp ||
         (arg->stack_base < process->exec_info.stack_top && end > process->exec_info.stack_base))
         return NT_BUSY;

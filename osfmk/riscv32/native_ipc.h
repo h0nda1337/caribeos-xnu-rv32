@@ -29,6 +29,7 @@
  * Created for the experimental CaribeOS XNU RV32 port on 2026-10-12.
  * Native message ports; no Wayland, X11 or Linux kernel dependency.
  * Modified 2026-11-28: additive sender-credential operations.
+ * Modified 2026-12-26: resolve an active AppServer channel for pixel sharing.
  */
 #ifndef CARIBE_NATIVE_IPC_H
 #define CARIBE_NATIVE_IPC_H
@@ -72,6 +73,7 @@ struct caribe_ipc_request {
 };
 typedef char caribe_ipc_abi_size[(sizeof(struct caribe_ipc_request) == 128) ? 1 : -1];
 #ifdef KERNEL
+int riscv32_native_ipc_surface_peers(uint32_t channel, uint32_t *creator, uint32_t *recipient);
 int riscv32_native_ipc_ioctl(uint32_t request, uint32_t user_arg);
 void riscv32_native_ipc_release_owner(uint32_t pid);
 #endif

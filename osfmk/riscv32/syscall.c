@@ -30,6 +30,7 @@
  * port of Apple XNU 2050.48.11 on 2026-07-14.
  * Modified 2026-10-13: native port ECALL, without broadening Linux worker syscalls.
  * Modified 2026-10-14: opt-in bounded allocator VM channel, separate from Linux worker syscalls.
+ * Modified 2026-12-26: dispatch opt-in native surfaces independently of Linux FDs.
  */
 
 #line 1
@@ -38,6 +39,7 @@
 #include <machine/native_thread.h>
 #include <machine/native_sync.h>
 #include <machine/native_ipc.h>
+#include <machine/native_area.h>
 #include <kern/thread.h>
 
 #define RISCV32_ECALL_SIZE	4U
@@ -77,11 +79,12 @@ riscv32_syscall_dispatch(riscv_saved_state_t *state, int user_mode)
 	riscv32_syscall_advance_pc(state);
 	if (raw_number == CARIBE_THREAD_VM_ECALL) return riscv32_linux_native_heap_dispatch(state);
 	if (raw_number == CARIBE_THREAD_ECALL || raw_number == CARIBE_THREAD_SYNC_ECALL ||
-	    raw_number == CARIBE_THREAD_IPC_ECALL) {
+	    raw_number == CARIBE_THREAD_IPC_ECALL || raw_number == CARIBE_SURFACE_ECALL) {
 		uint32_t user_arg = state->thread.x[RISCV_X_A0];
 		uint32_t error;
 		if (raw_number == CARIBE_THREAD_ECALL) error = riscv32_native_thread_ioctl(CARIBE_THREAD_CALL, user_arg);
 		else if (raw_number == CARIBE_THREAD_SYNC_ECALL) error = riscv32_native_sync_ioctl(CARIBE_SYNC_CALL, user_arg);
+		else if (raw_number == CARIBE_SURFACE_ECALL) error = riscv32_native_area_ioctl(raw_number, user_arg);
 		else error = riscv32_native_ipc_ioctl(CARIBE_IPC_CALL, user_arg);
 		if (error) riscv32_syscall_return_errno(state, error);
 		else state->thread.x[RISCV_X_A0] = state->thread.x[RISCV_X_A1] = 0;

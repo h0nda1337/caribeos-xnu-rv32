@@ -30,6 +30,7 @@
  * Bounded message ports with scheduler waits and process-owned lifecycle.
  * Modified 2026-10-13: independent native-thread waits and preemption-safe locks.
  * Modified 2026-11-28: stamp sender identity and attest owned message endpoints.
+ * Modified 2026-12-26: authorize surfaces from generation-checked AppServer channels.
  */
 #include <machine/native_ipc.h>
 #include <machine/copyio.h>
@@ -125,6 +126,24 @@ static uint32_t owned_endpoint(uint32_t id, uint32_t pid)
 {
     caribe_ipc_port_t *p = get_port(id);
     return p && p->owner == pid ? id : 0;
+}
+
+int riscv32_native_ipc_surface_peers(uint32_t channel, uint32_t *creator, uint32_t *recipient)
+{
+    caribe_ipc_port_t *server, *port;
+    int found = 0;
+    ipc_init();
+    ipc_lock_queue();
+    server = get_port(server_id);
+    port = get_port(channel);
+    if (server && port && server->owner == port->owner && port->bound_sender &&
+        owned_endpoint(port->bound_endpoint, port->bound_sender)) {
+        *creator = port->owner;
+        *recipient = port->bound_sender;
+        found = 1;
+    }
+    ipc_unlock_queue();
+    return found;
 }
 
 static void clear_port_locked(uint32_t slot)

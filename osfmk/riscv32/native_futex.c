@@ -21,9 +21,11 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-10-13. Opt-in private futex WAIT/WAKE only.
+ * Modified 2026-12-26: keep private wait queues out of shared pixel memory.
  */
 #include <machine/native_thread.h>
 #include <machine/bootinfo.h>
+#include <machine/native_area.h>
 #include <machine/copyio.h>
 #include <machine/cpu_data.h>
 #include <machine/linux_process.h>
@@ -102,6 +104,7 @@ boolean_t riscv32_native_futex_dispatch(riscv_saved_state_t *state, boolean_t ti
     if (op != (FUTEX_PRIVATE | FUTEX_WAIT) && op != (FUTEX_PRIVATE | FUTEX_WAKE))
         return futex_finish(state, -38);
     if (address & 3U) return futex_finish(state, -22);
+    if (riscv32_surface_range(address,4U)) return futex_finish(state,-22);
     if (!riscv32_pmap_user_range_accessible(process->pmap, address, 4U, FALSE))
         return futex_finish(state, -14);
     kva = riscv32_phys_to_kva(pmap_extract(process->pmap, address));
