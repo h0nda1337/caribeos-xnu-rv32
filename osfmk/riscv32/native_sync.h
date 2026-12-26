@@ -37,7 +37,7 @@
 #define CARIBE_SYNC_STATS 6U
 #define CARIBE_SYNC_WAIT 1U
 #define CARIBE_SYNC_GLOBAL 2U
-#define CARIBE_SYNC_MAX_OBJECTS 64U
+#define CARIBE_SYNC_MAX_OBJECTS 112U
 #define CARIBE_SYNC_MAX_VALUE 0x7fffffffU
 struct caribe_sync_request {
     uint32_t abi, operation, id, units, value, flags, owner, holder;

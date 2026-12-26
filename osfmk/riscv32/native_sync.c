@@ -53,6 +53,10 @@ typedef struct {
     uint32_t owner, generation, value, global, holder, sequence;
     char name[64];
 } native_semaphore_t;
+/* The low seven bits contain a one-based slot, zero is invalid. */
+#if CARIBE_SYNC_MAX_OBJECTS > 127U
+#error "native semaphore table exceeds the handle namespace"
+#endif
 static native_semaphore_t objects[CARIBE_SYNC_MAX_OBJECTS];
 static decl_simple_lock_data(, sync_lock);
 /* RV32 simple locks are atomic but do not suppress same-hart kernel

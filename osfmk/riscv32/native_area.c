@@ -217,13 +217,16 @@ static int choose_address(pmap_t pmap, struct caribe_area_request *arg, int surf
 {
     uint32_t address, base = surface ? CARIBE_SURFACE_BASE : CARIBE_AREA_BASE;
     uint32_t end = !surface && riscv32_boot_arg_has("native-surfaces") ? CARIBE_SURFACE_BASE : CARIBE_AREA_END;
+    /* An AppServer maps surfaces for every client. Keep the ordinary area
+     * stride, but do not spend a 2 MiB address slot per <=256 KiB surface. */
+    uint32_t stride = surface ? CARIBE_SURFACE_MAX_BYTES : CARIBE_AREA_SLOT_SIZE;
     if (arg->policy == CARIBE_AREA_EXACT) {
         if ((arg->address & 4095U) || arg->address < base ||
             (uint64_t)arg->address + arg->size > end) return AREA_INVAL;
         return range_free(pmap, arg->address, arg->size) ? 0 : AREA_EXIST;
     }
     if (arg->policy) return AREA_INVAL;
-    for (address = base; address < end; address += CARIBE_AREA_SLOT_SIZE) {
+    for (address = base; (uint64_t)address + arg->size <= end; address += stride) {
         if (range_free(pmap, address, arg->size)) { arg->address = address; return 0; }
     }
     return AREA_NOMEM;

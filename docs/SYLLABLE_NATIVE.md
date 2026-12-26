@@ -49,3 +49,22 @@ See [runtime APIs, exact limits and runners](https://github.com/h0nda1337/caribe
 and [recorded evidence](https://github.com/h0nda1337/caribeos-runtime-rv32/tree/develop/syllable-native-v0.2/docs/evidence/syllable-areas-v0.3).
 Full C++/Message/Looper/thread/bitmap/font/configuration/attribute support
 remains required before an authentic complete Syllable Desktop can boot.
+
+## Native Dock Profile
+
+The historical measurements above predate the opt-in AppServer bitmap
+protocol. With `native-surfaces`, the upper 32 MiB of the area arena
+(`[0x6e000000, 0x70000000)`) belongs to pixel views. Ordinary areas keep
+their 2 MiB slot stride. A surface is at most 256 KiB, so automatic
+placement advances by that size instead of wasting a 2 MiB slot. This lets
+the server map more than 16 bitmaps without increasing the 32-object,
+64-view or 1024-page limits. Surface grants still require the live IPC
+peer, do not survive fork, and are not generic shared memory.
+
+With Desktop, Dock and FileBrowser active on one server, the prior global
+limit of 64 semaphores was insufficient. The bounded table now holds 112
+entries. Seven low handle bits store a one-based slot; the ABI, generation
+bits, lock order and process cleanup rules are unchanged. Keep the matching
+runtime header and native sync probe together. The new table was exercised
+to exhaustion, recycled and checked with gates A-E on OpenSBI UP/SMP2 and
+SecureSBI SMP2, with RV32 userspace still on the boot CPU.
