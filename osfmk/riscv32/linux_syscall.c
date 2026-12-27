@@ -43,6 +43,7 @@
  * 2026-12-27: volatile desktop documents with OFD-aware reads, writes and rename.
  * 2026-12-27: Work notifications, scatter reads and descriptor readiness.
  * 2026-12-27: guarded Work move and remove via a directory description.
+ * 2026-12-27: bound desktop mmap metadata separately and share one copy page.
  */
 
 #line 1
@@ -527,7 +528,8 @@
 #define RISCV32_LINUX_BOOT_RAM_SIZE	(256U * 1024U * 1024U)
 #define RISCV32_LINUX_MMAP_BASE	0x60000000U
 #define RISCV32_LINUX_MMAP_PAGE_SIZE	4096U
-#define RISCV32_LINUX_MMAP_MAX_PAGES	256U
+#define RISCV32_LINUX_MMAP_MAX_PAGES RISCV32_LINUX_PROCESS_MMAP_PAGES
+#define RISCV32_LINUX_MMAP_BASE_PAGES RISCV32_LINUX_PROCESS_BASE_MMAP_PAGES
 #define RISCV32_LINUX_BRK_BASE		0x61000000U
 #define RISCV32_LINUX_BRK_MAX_PAGES	512U
 #define RISCV32_LINUX_NSEC_PER_SEC	1000000000ULL
@@ -609,7 +611,11 @@ static volatile uint32_t riscv32_linux_ofd_init_state;
 static decl_simple_lock_data(, riscv32_linux_vm_scratch_lock)
 static decl_simple_lock_data(, riscv32_linux_vm_call_lock)
 static riscv32_linux_ofd_stats_t riscv32_linux_ofd_stats;
-static uint8_t riscv32_linux_mmap_pages[RISCV32_LINUX_MMAP_MAX_PAGES]
+/* Non-process mappings use these pages in place. Process mappings instead
+ * copy the contents into an owned frame under vm_scratch_lock. */
+static uint8_t riscv32_linux_mmap_copy_page[RISCV32_LINUX_MMAP_PAGE_SIZE]
+    __attribute__((aligned(RISCV32_LINUX_MMAP_PAGE_SIZE)));
+static uint8_t riscv32_linux_mmap_pages[RISCV32_LINUX_MMAP_BASE_PAGES]
     [RISCV32_LINUX_MMAP_PAGE_SIZE]
     __attribute__((aligned(RISCV32_LINUX_MMAP_PAGE_SIZE)));
 static uint8_t riscv32_linux_brk_pages[RISCV32_LINUX_BRK_MAX_PAGES]
@@ -3858,13 +3864,14 @@ riscv32_linux_mmap_lowest_at_or_after(uint32_t min_vaddr)
 	uint32_t best_vaddr = UINT32_MAX;
 	int best = -1;
 
+	const riscv32_linux_mmap_page_t *entries = riscv32_linux_mmap_page_info;
 	for (i = 0; i < RISCV32_LINUX_MMAP_MAX_PAGES; i++) {
-		if (riscv32_linux_mmap_page_info[i].used != 1 ||
-		    riscv32_linux_mmap_page_info[i].vaddr < min_vaddr) {
+		if (entries[i].used != 1 ||
+		    entries[i].vaddr < min_vaddr) {
 			continue;
 		}
-		if (riscv32_linux_mmap_page_info[i].vaddr < best_vaddr) {
-			best_vaddr = riscv32_linux_mmap_page_info[i].vaddr;
+		if (entries[i].vaddr < best_vaddr) {
+			best_vaddr = entries[i].vaddr;
 			best = (int)i;
 		}
 	}
@@ -9910,26 +9917,24 @@ riscv32_linux_mmap_page_index(uint32_t vaddr)
 {
 	uint32_t i;
 
+	const riscv32_linux_mmap_page_t *entries = riscv32_linux_mmap_page_info;
 	for (i = 0; i < RISCV32_LINUX_MMAP_MAX_PAGES; i++) {
-		if (riscv32_linux_mmap_page_info[i].used != 0 &&
-		    riscv32_linux_mmap_page_info[i].vaddr == vaddr) {
+		if (entries[i].used != 0 &&
+		    entries[i].vaddr == vaddr) {
 			return (int)i;
 		}
 	}
 	return -1;
 }
 
-static int
-riscv32_linux_mmap_free_slot(void)
+static uint32_t
+riscv32_linux_mmap_limit(void)
 {
-	uint32_t i;
-
-	for (i = 0; i < RISCV32_LINUX_MMAP_MAX_PAGES; i++) {
-		if (riscv32_linux_mmap_page_info[i].used == 0) {
-			return (int)i;
-		}
+	if (riscv32_linux_process_current() != (riscv32_linux_process_t *)0 &&
+	    riscv32_boot_arg_has("native-desktop")) {
+		return RISCV32_LINUX_MMAP_MAX_PAGES;
 	}
-	return -1;
+	return RISCV32_LINUX_MMAP_BASE_PAGES;
 }
 
 static boolean_t
@@ -9970,20 +9975,24 @@ riscv32_linux_mmap_range_resident(uint32_t addr, uint32_t len)
 static boolean_t
 riscv32_linux_mmap_find_free_vaddr(uint32_t page_count, uint32_t *vaddr_out)
 {
-	uint32_t first;
+	const riscv32_linux_mmap_page_t *entries = riscv32_linux_mmap_page_info;
+	const uint32_t limit = riscv32_linux_mmap_limit();
+	uint32_t taken[(RISCV32_LINUX_MMAP_MAX_PAGES + 31U) / 32U] = {0};
+	uint32_t i, length = 0;
 
-	if (page_count == 0 || page_count > RISCV32_LINUX_MMAP_MAX_PAGES ||
-	    vaddr_out == (uint32_t *)0) {
-		return FALSE;
+	if (!page_count || page_count > limit || !vaddr_out) return FALSE;
+	/* Fixed mappings consume slots but need not lie inside this arena. */
+	for (i = 0; i < limit; ++i) {
+		uint32_t page;
+		if (!entries[i].used || entries[i].vaddr < RISCV32_LINUX_MMAP_BASE) continue;
+		page = (entries[i].vaddr - RISCV32_LINUX_MMAP_BASE) / RISCV32_LINUX_MMAP_PAGE_SIZE;
+		if (page < limit) taken[page / 32U] |= 1U << (page % 32U);
 	}
-	for (first = 0; first + page_count <= RISCV32_LINUX_MMAP_MAX_PAGES;
-	    first++) {
-		uint32_t addr = RISCV32_LINUX_MMAP_BASE +
-		    first * RISCV32_LINUX_MMAP_PAGE_SIZE;
-		uint32_t len = page_count * RISCV32_LINUX_MMAP_PAGE_SIZE;
-
-		if (!riscv32_linux_mmap_range_mapped(addr, len)) {
-			*vaddr_out = addr;
+	for (i = 0; i < limit; ++i) {
+		length = (taken[i / 32U] & (1U << (i % 32U))) ? 0U : length + 1U;
+		if (length == page_count) {
+			*vaddr_out = RISCV32_LINUX_MMAP_BASE +
+			    (i + 1U - length) * RISCV32_LINUX_MMAP_PAGE_SIZE;
 			return TRUE;
 		}
 	}
@@ -10061,37 +10070,34 @@ riscv32_linux_mmap_load_range(pmap_t pmap, uint32_t vaddr,
     const riscv32_linux_initrd_file_t *file, uint32_t file_offset,
     const char *path)
 {
-	int slots[RISCV32_LINUX_MMAP_MAX_PAGES];
-	uint32_t page;
+	uint16_t slots[RISCV32_LINUX_MMAP_MAX_PAGES];
+	riscv32_linux_mmap_page_t *entries = riscv32_linux_mmap_page_info;
+	const uint32_t limit = riscv32_linux_mmap_limit();
+	const boolean_t managed = riscv32_linux_process_current() != (riscv32_linux_process_t *)0;
+	uint32_t page, found = 0;
 	uint32_t source = file == (const riscv32_linux_initrd_file_t *)0 ?
 	    RISCV32_LINUX_VMA_SOURCE_ANON : RISCV32_LINUX_VMA_SOURCE_INITRD;
 
-	for (page = 0; page < RISCV32_LINUX_MMAP_MAX_PAGES; page++) {
-		slots[page] = -1;
+	/* VM calls are serialized. Count available metadata before reserving it. */
+	for (page = 0; page < limit && found < page_count; ++page) {
+		if (!entries[page].used) slots[found++] = (uint16_t)page;
 	}
-	for (page = 0; page < page_count; page++) {
-		int slot = riscv32_linux_mmap_free_slot();
-
-		if (slot < 0) {
-			goto fail;
-		}
-		slots[page] = slot;
-		riscv32_linux_mmap_page_info[slot].used = 2;
-	}
+	if (found != page_count) return FALSE;
+	for (page = 0; page < page_count; ++page) entries[slots[page]].used = 2;
 	for (page = 0; page < page_count; page++) {
 		uint32_t page_vaddr = vaddr +
 		    page * RISCV32_LINUX_MMAP_PAGE_SIZE;
 		uint32_t page_file_offset = file_offset +
 		    page * RISCV32_LINUX_MMAP_PAGE_SIZE;
 		int slot = slots[page];
+		uint8_t *scratch = managed ? riscv32_linux_mmap_copy_page :
+		    riscv32_linux_mmap_pages[slot];
 		boolean_t prepared;
 
 		riscv32_linux_ofd_init();
 		simple_lock(&riscv32_linux_vm_scratch_lock);
-		prepared = riscv32_linux_mmap_prepare_page(
-		    riscv32_linux_mmap_pages[slot], file, page_file_offset);
-		if (prepared) prepared = riscv32_linux_enter_static_page(pmap, page_vaddr,
-		    riscv32_linux_mmap_pages[slot], prot);
+		prepared = riscv32_linux_mmap_prepare_page(scratch, file, page_file_offset);
+		if (prepared) prepared = riscv32_linux_enter_static_page(pmap, page_vaddr, scratch, prot);
 		simple_unlock(&riscv32_linux_vm_scratch_lock);
 		if (!prepared) {
 			goto fail;
@@ -10103,11 +10109,7 @@ riscv32_linux_mmap_load_range(pmap_t pmap, uint32_t vaddr,
 
 fail:
 	for (page = 0; page < page_count; page++) {
-		if (slots[page] >= 0) {
-			riscv32_linux_zero(
-			    &riscv32_linux_mmap_page_info[slots[page]],
-			    sizeof(riscv32_linux_mmap_page_info[slots[page]]));
-		}
+		riscv32_linux_zero(&entries[slots[page]], sizeof(entries[slots[page]]));
 	}
 	riscv32_linux_mmap_unmap_range(pmap, vaddr,
 	    page_count * RISCV32_LINUX_MMAP_PAGE_SIZE);
@@ -10226,7 +10228,7 @@ riscv32_linux_sys_mmap(riscv_saved_state_t *state)
 
 	map_size = riscv32_linux_page_up(len);
 	page_count = map_size / RISCV32_LINUX_MMAP_PAGE_SIZE;
-	if (page_count == 0 || page_count > RISCV32_LINUX_MMAP_MAX_PAGES) {
+	if (page_count == 0 || page_count > riscv32_linux_mmap_limit()) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOMEM);
 		return TRUE;
 	}
