@@ -32,6 +32,7 @@
  * Modified 2026-12-26: report opt-in desktop table limits in STATS.
  * Modified 2026-12-26: kernel-only interfaces for anonymous files.
  * Modified 2026-12-27: AppServer-private Mach-backed composition surfaces.
+ * Modified 2026-12-27: reserve desktop metadata for wallpaper and Dock caches.
  */
 #ifndef CARIBE_NATIVE_AREA_H
 #define CARIBE_NATIVE_AREA_H
@@ -58,8 +59,9 @@
 #define CARIBE_SURFACE_MAX_BYTES (256U*256U*4U)
 #define CARIBE_AREA_MAX_OBJECTS 32U
 #define CARIBE_AREA_MAX_VIEWS 64U
-#define CARIBE_AREA_DESKTOP_OBJECTS 56U
-#define CARIBE_AREA_DESKTOP_VIEWS 112U
+/* Two views per shared bitmap, within the existing 7-bit view slot. */
+#define CARIBE_AREA_DESKTOP_OBJECTS 63U
+#define CARIBE_AREA_DESKTOP_VIEWS (CARIBE_AREA_DESKTOP_OBJECTS * 2U)
 #define CARIBE_AREA_POOL_PAGES 1024U
 #define CARIBE_AREA_MAX_PAGES 512U
 #define CARIBE_AREA_BASE 0x68000000U
