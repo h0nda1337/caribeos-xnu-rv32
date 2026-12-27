@@ -33,6 +33,7 @@
  * Modified 2026-12-26: account for each GUI client's live views independently.
  * Modified 2026-12-26: larger metadata tables only with native-desktop.
  * Modified 2026-12-26: OFD-backed memfd views and page-offset inheritance.
+ * Modified 2026-12-27: private bounded AppServer backbuffers from Mach VM.
  */
 #include <machine/native_area.h>
 #include <machine/bootinfo.h>
@@ -45,6 +46,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <vm/pmap.h>
+#include <vm/vm_page.h>
 #include <string.h>
 
 #define AREA_PERM 1
@@ -56,9 +58,56 @@
 #define AREA_NOTTY 25
 #define AREA_NOSPC 28
 #define AREA_NOTSUP 95
+
+/* Keep the shared bitmap/memfd pool untouched. These untabled Mach pages
+ * remain busy until the last translation is gone. Neither the page free
+ * queue nor a multi-page clear is entered under the area table spinlock. */
+typedef struct {
+    volatile uint32_t held;
+    uint32_t count;
+    vm_page_t pages[CARIBE_AREA_MAX_PAGES];
+} caribe_buffer_t;
+static caribe_buffer_t buffers[CARIBE_BACKBUFFER_SLOTS];
+static uint32_t buffer_allocations, buffer_frees;
+
+static void drop_buffer(caribe_buffer_t *buffer)
+{
+    if (!buffer) return;
+    while (buffer->count) {
+        vm_page_t page = buffer->pages[--buffer->count];
+        buffer->pages[buffer->count] = VM_PAGE_NULL;
+        pmap_zero_page(page->phys_page);
+        vm_page_release(page);
+    }
+    __sync_lock_release(&buffer->held);
+}
+
+static caribe_buffer_t *grab_buffer(uint32_t count)
+{
+    uint32_t i;
+    caribe_buffer_t *b;
+    if (!count || count > CARIBE_AREA_MAX_PAGES) return 0;
+    for (i = 0; i < CARIBE_BACKBUFFER_SLOTS; ++i)
+        if (__sync_bool_compare_and_swap(&buffers[i].held, 0U, 1U)) break;
+    if (i == CARIBE_BACKBUFFER_SLOTS) return 0;
+    b = &buffers[i];
+    while (b->count < count) {
+        vm_page_t page;
+        if (vm_page_free_count <= vm_page_free_reserved + 128U) break;
+        page = vm_page_grab();
+        if (page == VM_PAGE_NULL) break;
+        pmap_zero_page(page->phys_page);
+        b->pages[b->count++] = page;
+    }
+    if (b->count == count) return b;
+    drop_buffer(b);
+    return 0;
+}
+
 typedef struct {
     uint32_t count, references, channel, creator, recipient;
     uint32_t key, bytes, seals;
+    caribe_buffer_t *buffer;
     uint32_t pages[CARIBE_AREA_MAX_PAGES];
 } caribe_area_object_t;
 typedef struct {
@@ -156,10 +205,13 @@ static void free_object(uint32_t slot)
 {
     caribe_area_object_t *object = &objects[slot];
     if (object->references) panic("riscv32: shared area freed with live references");
-    (void)resize_pages(object, 0);
+    if (object->buffer) {
+        buffer_frees += object->count;
+        frees += object->count;
+    } else (void)resize_pages(object, 0);
     memset(object, 0, sizeof(*object));
 }
-static void delete_view(caribe_area_view_t *view)
+static caribe_buffer_t *delete_view(caribe_area_view_t *view)
 {
     uint32_t generation = view->generation;
     uint32_t object_slot = view->object;
@@ -170,16 +222,27 @@ static void delete_view(caribe_area_view_t *view)
     object->references--;
     memset(view, 0, sizeof(*view));
     view->generation = generation;
-    if (!object->references) free_object(object_slot);
+    if (!object->references) {
+        caribe_buffer_t *retired = object->buffer;
+        free_object(object_slot);
+        return retired;
+    }
+    return 0;
 }
 void riscv32_native_area_release_owner(uint32_t pid)
 {
-    uint32_t i;
+    uint32_t i, count = 0;
+    caribe_buffer_t *retired[CARIBE_BACKBUFFER_SLOTS];
     if (!pid || __sync_fetch_and_add(&initialized, 0U) != 2U) return;
     lock_areas();
-    for (i = 0; i < view_limit; i++)
-        if (views[i].owner == pid) delete_view(&views[i]);
+    for (i = 0; i < view_limit; i++) {
+        if (views[i].owner == pid) {
+            caribe_buffer_t *buffer = delete_view(&views[i]);
+            if (buffer) retired[count++] = buffer;
+        }
+    }
     unlock_areas();
+    while (count) drop_buffer(retired[--count]);
 }
 int riscv32_native_area_inherit(uint32_t parent, uint32_t child, pmap_t pmap)
 {
@@ -271,7 +334,8 @@ static int map_pages(pmap_t pmap, caribe_area_object_t *object, uint32_t first,
     uint32_t i;
     for (i = 0; i < size / 4096U; i++) {
         uint32_t va = address + i * 4096U;
-        ppnum_t physical = area_ppnum(object->pages[first + i]);
+        ppnum_t physical = object->buffer ? object->buffer->pages[first + i]->phys_page :
+            area_ppnum(object->pages[first + i]);
         pmap_enter(pmap, va, physical, protection, protection, 0, TRUE);
         if ((pmap_extract(pmap, va) >> PAGE_SHIFT) != physical) {
             pmap_remove(pmap, address, address + size);
@@ -569,6 +633,8 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     uint32_t i, slot, object_slot, needed;
     int error = 0, creating, surface = request == CARIBE_SURFACE_ECALL;
     uint32_t creator = 0, recipient = 0, channel = 0;
+    int private_buffer = 0;
+    caribe_buffer_t *pending = 0;
     if (surface && !riscv32_boot_arg_has("native-surfaces")) return AREA_NOTSUP;
     if (!surface && request != CARIBE_AREA_CALL) return AREA_NOTTY;
     if (!process || process->pmap == PMAP_NULL) return AREA_PERM;
@@ -578,7 +644,22 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     if (arg.abi != CARIBE_AREA_ABI || arg.reserved[0] || arg.reserved[1] || arg.reserved[2]) return AREA_INVAL;
     if (surface) {
         if (arg.policy || arg.address) return AREA_INVAL;
-        if (arg.operation == CARIBE_AREA_CREATE || arg.operation == CARIBE_AREA_CLONE) {
+        private_buffer = arg.operation == CARIBE_SURFACE_BACKBUFFER;
+        if (private_buffer || arg.operation == CARIBE_SURFACE_BACKBUFFER_STATS) {
+            if (!riscv32_boot_arg_has("native-desktop"))
+                return AREA_NOTSUP;
+            if (arg.source || arg.objects || arg.views || arg.pages || arg.allocations || arg.frees)
+                return AREA_INVAL;
+            if (private_buffer) {
+                if (!arg.size || arg.size > CARIBE_AREA_MAX_PAGES * 4096U ||
+                    (arg.size & 4095U) || arg.protection != (VM_PROT_READ | VM_PROT_WRITE))
+                    return AREA_INVAL;
+                channel = arg.id;
+                if (!riscv32_native_ipc_surface_peers(channel, &creator, &recipient) ||
+                    process->pid != creator) return AREA_PERM;
+                recipient = 0; /* Server-owned storage is never cloned to an application. */
+            } else if (arg.id || arg.size || arg.protection) return AREA_INVAL;
+        } else if (arg.operation == CARIBE_AREA_CREATE || arg.operation == CARIBE_AREA_CLONE) {
             if (!arg.size || arg.size > CARIBE_SURFACE_MAX_BYTES || (arg.size & 4095U) ||
                 arg.protection != (VM_PROT_READ | VM_PROT_WRITE)) return AREA_INVAL;
             channel = arg.id;
@@ -589,7 +670,24 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         } else if (arg.operation != CARIBE_AREA_DELETE && arg.operation != CARIBE_AREA_STATS) return AREA_INVAL;
     }
     area_init();
+    if (private_buffer) {
+        pending = grab_buffer(arg.size / 4096U);
+        if (!pending) return AREA_NOMEM;
+    }
     lock_areas();
+    if (surface && arg.operation == CARIBE_SURFACE_BACKBUFFER_STATS) {
+        arg.id = CARIBE_BACKBUFFER_SLOTS;
+        arg.source = CARIBE_AREA_MAX_PAGES;
+        for (i = 0; i < object_limit; ++i) {
+            if (!objects[i].buffer) continue;
+            ++arg.objects;
+            arg.views += objects[i].references;
+            arg.pages += objects[i].count;
+        }
+        arg.allocations = buffer_allocations;
+        arg.frees = buffer_frees;
+        goto output;
+    }
     if (surface && arg.operation == CARIBE_SURFACE_LOCAL_STATS) {
         uint8_t seen[CARIBE_AREA_DESKTOP_OBJECTS] = {0};
         arg.views = arg.pages = arg.objects = 0;
@@ -615,6 +713,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         for (i = 0; i < object_limit; i++) arg.objects += objects[i].references != 0;
         for (i = 0; i < view_limit; i++) arg.views += views[i].owner != 0;
         for (i = 0; i < CARIBE_AREA_POOL_PAGES; i++) arg.pages += page_used[i] != 0;
+        arg.pages += buffer_allocations - buffer_frees;
         arg.allocations = allocations;
         arg.frees = frees;
         goto output;
@@ -623,7 +722,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         view = find_view(arg.id, process->pid);
         if (!view) { error = find_view(arg.id, 0) ? AREA_PERM : AREA_NOENT; goto done; }
         if (surface != !!objects[view->object].channel) { error = AREA_PERM; goto done; }
-        if (arg.operation == CARIBE_AREA_DELETE) { delete_view(view); goto done; }
+        if (arg.operation == CARIBE_AREA_DELETE) { pending = delete_view(view); goto done; }
         arg.address = view->address;
         arg.size = view->size;
         arg.protection = view->protection;
@@ -631,7 +730,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         memcpy(arg.name, view->name, sizeof(arg.name));
         goto output;
     }
-    creating = arg.operation == CARIBE_AREA_CREATE;
+    creating = private_buffer || arg.operation == CARIBE_AREA_CREATE;
     if (!creating && arg.operation != CARIBE_AREA_CLONE) { error = AREA_INVAL; goto done; }
     for (i = 0; i < sizeof(arg.name) && arg.name[i]; i++) { }
     if (i == sizeof(arg.name) || !arg.name[0] ||
@@ -645,7 +744,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         if (!source) source = find_view(arg.source, 0);
         if (!source) { error = AREA_NOENT; goto done; }
         object = &objects[source->object];
-        if (object->channel != channel || (surface &&
+        if (object->buffer || object->channel != channel || (surface &&
             (object->creator != source->owner || object->creator != creator ||
              object->recipient != process->pid || source->size != arg.size))) {
             error = AREA_PERM; goto done;
@@ -665,13 +764,22 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
         if (!views[slot].owner && views[slot].generation < 0x00ffffffU) break;
     }
     if (slot == view_limit) { error = AREA_NOSPC; goto done; }
-    error = choose_address(process->pmap, &arg, surface);
+    /* Large private buffers use the ordinary 2 MiB VA stride, never the
+     * dense bitmap slots. The channel still enforces surface-only access. */
+    error = choose_address(process->pmap, &arg, surface && !private_buffer);
     if (error) goto done;
     object = &objects[object_slot];
     needed = arg.size / 4096U;
     if (creating) {
-        error = resize_pages(object, needed);
-        if (error) goto done;
+        if (private_buffer) {
+            object->buffer = pending;
+            object->count = needed;
+            buffer_allocations += needed;
+            allocations += needed;
+        } else {
+            error = resize_pages(object, needed);
+            if (error) goto done;
+        }
         object->channel = channel;
         object->creator = creator;
         object->recipient = recipient;
@@ -695,6 +803,7 @@ int riscv32_native_area_ioctl(uint32_t request, uint32_t user_arg)
     view->protection = arg.protection;
     memcpy(view->name, arg.name, sizeof(arg.name));
     object->references++;
+    pending = 0; /* The published object owns the pages. */
     __sync_synchronize();
     goto done;
 rollback:
@@ -705,5 +814,6 @@ output:
     error = riscv32_copyout(&arg, user_arg, sizeof(arg)) ? AREA_FAULT : 0;
 done:
     unlock_areas();
+    drop_buffer(pending);
     return error;
 }
