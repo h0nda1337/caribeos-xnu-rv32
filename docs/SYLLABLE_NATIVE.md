@@ -151,3 +151,21 @@ initrd child, Bash redirection, independent RV32 processes, directory
 cursors and cleanup on OpenSBI UP/SMP and SecureSBI SMP. File-backed mmap,
 execution, nested directories, ownership changes, hard links and persistence
 are outside this interface.
+
+### Conditional Publish
+
+An RV32 controller can stage a document with `open(Work, O_TMPFILE |
+O_WRONLY, 0600)`. The staging inode is invisible in directory scans and
+has no link; failure or process exit cannot leave a partial file name.
+After writing, `CARIBE_WORK_PUBLISH` (0x40505701) takes the 80-byte ABI
+from the companion runtime's `include/uapi/caribe_work.h`. Only an open
+writable unnamed Work file is eligible. A zero identity means create only.
+For replacement, the target inode and its content mtime in nanoseconds
+must both match. The mount advances content time even across identical
+clock readings. Namespace changes do not modify that content timestamp.
+
+Validation and copying the request precede the locked commit. On a stale
+version, missing original, occupied name or mode error the target is left
+alone. A successful publish preserves destination mode on replacement,
+retains the old inode for existing readers, and consumes the staging
+capability. Ordinary POSIX rename keeps its unconditional semantics.

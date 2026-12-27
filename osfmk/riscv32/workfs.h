@@ -48,6 +48,10 @@
 #define RV_WORK_CREATE 4U
 #define RV_WORK_EXCLUSIVE 8U
 #define RV_WORK_TRUNCATE 16U
+#define RV_WORK_TEMPORARY 32U
+
+#define CARIBE_WORK_ABI 0x00010000U
+#define CARIBE_WORK_PUBLISH 0x40505701U
 
 typedef struct {
 	uint32_t ino, mode, size, links;
@@ -61,6 +65,7 @@ boolean_t riscv32_work_root(const char *path);
 uint32_t riscv32_work_stat(const char *path, uint32_t ino, riscv32_work_stat_t *info);
 uint32_t riscv32_work_open(const char *path, uint32_t operation, uint32_t mode, uint32_t *ino);
 void riscv32_work_close(uint32_t ino);
+uint32_t riscv32_work_publish(uint32_t ino, uint32_t user_request);
 uint32_t riscv32_work_unlink(const char *path);
 uint32_t riscv32_work_rename(const char *from, const char *to, boolean_t exclusive);
 boolean_t riscv32_work_readlink(uint32_t ino, char *buf, uint32_t size);

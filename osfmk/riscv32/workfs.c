@@ -37,6 +37,7 @@
 #include "workfs.h"
 
 #define WF_ENOENT 2U
+#define WF_ESTALE 116U
 #define WF_EBADF 9U
 #define WF_EACCES 13U
 #define WF_EFAULT 14U
@@ -122,25 +123,30 @@ riscv32_work_path(const char *path)
 	    (path[len] == '/' || !path[len]);
 }
 
-/* All paths arrive canonicalized by resolve_path_at(). */
 static uint32_t
-leaf(const char *path, const char **name)
+validate_name(const char *p)
 {
-	const char *p;
 	uint32_t i;
 
-	if (!riscv32_work_path(path)) return WF_ENOENT;
-	if (riscv32_work_root(path)) return WF_EISDIR;
-	p = path + sizeof(RV_WORK_ROOT);
 	if (!*p || !strcmp(p, ".") || !strcmp(p, "..")) return WF_EINVAL;
 	for (i = 0; p[i]; ++i) {
 		if (p[i] == '/') return WF_ENOENT;
 		if ((uint8_t)p[i] < 32U || p[i] == 127 || p[i] == '\\') return WF_EINVAL;
 		if (i == RV_WORK_NAME_MAX) return WF_ENAMETOOLONG;
 	}
-	*name = p;
 	return 0;
 }
+
+/* All paths arrive canonicalized by resolve_path_at(). */
+static uint32_t
+leaf(const char *path, const char **name)
+{
+	if (!riscv32_work_path(path)) return WF_ENOENT;
+	if (riscv32_work_root(path)) return WF_EISDIR;
+	*name = path + sizeof(RV_WORK_ROOT);
+	return validate_name(*name);
+}
+
 
 static work_node_t *
 lookup(const char *name)
@@ -169,13 +175,24 @@ drop_link(work_node_t *node)
 	if (!node->opens) memset(node, 0, sizeof(*node));
 }
 
+/* A content change always advances the optimistic concurrency token, even
+ * on a coarse RTC, a backwards adjustment or eventual inode reuse. */
+static void
+modified(work_node_t *node)
+{
+	static uint64_t last;
+	uint64_t now = riscv32_realtime_ns();
+	last = now > last ? now : last + 1U;
+	node->st.ctime_ns = node->st.mtime_ns = last;
+}
+
 static void
 resize(work_node_t *node, uint32_t size)
 {
 	if (size < node->st.size)
 		memset(node->bytes + size, 0, node->st.size - size);
 	node->st.size = size;
-	node->st.ctime_ns = node->st.mtime_ns = riscv32_realtime_ns();
+	modified(node);
 }
 
 uint32_t
@@ -203,13 +220,18 @@ riscv32_work_stat(const char *path, uint32_t ino, riscv32_work_stat_t *info)
 uint32_t
 riscv32_work_open(const char *path, uint32_t op, uint32_t mode, uint32_t *ino)
 {
-	const char *name;
-	uint32_t i, error = leaf(path, &name);
+	const char *name = NULL;
+	uint32_t i, error = 0;
 	work_node_t *node;
 
-	if (error) return error;
+	if (op & RV_WORK_TEMPORARY) {
+		if (!riscv32_work_root(path)) return WF_EINVAL;
+	} else {
+		error = leaf(path, &name);
+		if (error) return error;
+	}
 	simple_lock(&work_lock);
-	node = lookup(name);
+	node = name ? lookup(name) : NULL;
 	if (!node) {
 		if (!(op & RV_WORK_CREATE)) {
 			error = WF_ENOENT;
@@ -225,11 +247,14 @@ riscv32_work_open(const char *path, uint32_t op, uint32_t mode, uint32_t *ino)
 			if (++sequence == 0x58000000U) sequence = RV_WORK_ROOT_INO + 1U;
 		} while (by_ino(sequence));
 		node->st.ino = sequence;
-		node->st.links = 1;
 		node->st.mode = WF_REG | (mode & 0666U);
-		strlcpy(node->name, name, sizeof(node->name));
-		resize(node, 0);
-		node->st.atime_ns = root.mtime_ns = root.ctime_ns = node->st.mtime_ns;
+		modified(node);
+		node->st.atime_ns = node->st.mtime_ns;
+		if (name) {
+			strlcpy(node->name, name, sizeof(node->name));
+			node->st.links = 1;
+			root.mtime_ns = root.ctime_ns = node->st.mtime_ns;
+		}
 	} else {
 		if ((op & RV_WORK_CREATE) && (op & RV_WORK_EXCLUSIVE)) {
 			error = WF_EEXIST;
@@ -259,6 +284,51 @@ riscv32_work_close(uint32_t ino)
 	if (!node || !node->opens) panic("riscv32: workfs stale OFD ino=%u", ino);
 	if (!--node->opens && !node->st.links) memset(node, 0, sizeof(*node));
 	simple_unlock(&work_lock);
+}
+
+/* Wire layout shared with the runtime's include/uapi/caribe_work.h.
+ * The caller must hold a writable description of the staging node. */
+struct work_publish {
+	uint32_t abi, expected_ino;
+	uint64_t expected_mtime_ns;
+	char name[64];
+};
+typedef char work_publish_size[sizeof(struct work_publish) == 80 ? 1 : -1];
+
+uint32_t
+riscv32_work_publish(uint32_t ino, uint32_t user_request)
+{
+	struct work_publish req;
+	work_node_t *src, *dst;
+	uint32_t error;
+
+	if (riscv32_copyin(user_request, &req, sizeof(req))) return WF_EFAULT;
+	if (req.abi != CARIBE_WORK_ABI || req.name[sizeof(req.name) - 1U] ||
+	    (!req.expected_ino && req.expected_mtime_ns)) return WF_EINVAL;
+	error = validate_name(req.name);
+	if (error) return error;
+
+	/* Check and publish under one mount lock, with no fallible operation
+	 * after the old link is removed. An unlinked named file is not a temp. */
+	simple_lock(&work_lock);
+	src = by_ino(ino);
+	dst = lookup(req.name);
+	if (!src || src->st.links || src->name[0]) error = WF_EINVAL;
+	else if (!req.expected_ino && dst) error = WF_EEXIST;
+	else if (req.expected_ino && (!dst || dst->st.ino != req.expected_ino ||
+	    dst->st.mtime_ns != req.expected_mtime_ns)) error = WF_ESTALE;
+	else if (dst && !(dst->st.mode & 0200U)) error = WF_EACCES;
+	else {
+		if (dst) {
+			src->st.mode = dst->st.mode;
+			drop_link(dst);
+		}
+		strlcpy(src->name, req.name, sizeof(src->name));
+		src->st.links = 1;
+		src->st.ctime_ns = root.mtime_ns = root.ctime_ns = riscv32_realtime_ns();
+	}
+	simple_unlock(&work_lock);
+	return error;
 }
 
 uint32_t
@@ -310,7 +380,7 @@ riscv32_work_readlink(uint32_t ino, char *buf, uint32_t size)
 	node = by_ino(ino);
 	if (node) {
 		strlcpy(buf, RV_WORK_ROOT "/", size);
-		strlcat(buf, node->name, size);
+		strlcat(buf, node->name[0] ? node->name : "#unnamed", size);
 		if (!node->st.links) strlcat(buf, " (deleted)", size);
 	}
 	simple_unlock(&work_lock);
@@ -392,7 +462,7 @@ riscv32_work_io(uint32_t ino, uint32_t *offset, const riscv32_unix_iovec_t *vec,
 		if (writing) {
 			memcpy(node->bytes + pos, staging, n);
 			if (pos + n > node->st.size) node->st.size = pos + n;
-			node->st.mtime_ns = node->st.ctime_ns = riscv32_realtime_ns();
+			modified(node);
 		} else node->st.atime_ns = riscv32_realtime_ns();
 		*offset = pos + n;
 		*total = n;

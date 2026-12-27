@@ -441,6 +441,7 @@
 #define RISCV32_LINUX_O_RDWR		2U
 #define RISCV32_LINUX_O_NONBLOCK	04000U
 #define RISCV32_LINUX_O_CREAT 0100U
+#define RISCV32_LINUX_O_TMPFILE 020000000U /* also requires O_DIRECTORY */
 #define RISCV32_LINUX_O_EXCL 0200U
 #define RISCV32_LINUX_O_TRUNC 01000U
 #define RISCV32_LINUX_O_APPEND 02000U
@@ -5069,18 +5070,25 @@ riscv32_linux_open_work(const char *path, uint32_t flags, uint32_t mode, uint32_
 {
 	uint32_t access = flags & RISCV32_LINUX_O_ACCMODE;
 	uint32_t op = 0, error, ino;
+	boolean_t temporary = (flags & RISCV32_LINUX_O_TMPFILE) != 0;
 
 	if (access > RISCV32_LINUX_O_RDWR || flags & ~(RISCV32_LINUX_O_ACCMODE |
-	    RISCV32_LINUX_O_CREAT | RISCV32_LINUX_O_EXCL | RISCV32_LINUX_O_TRUNC |
+	    RISCV32_LINUX_O_CREAT | RISCV32_LINUX_O_EXCL | RISCV32_LINUX_O_TRUNC | RISCV32_LINUX_O_TMPFILE |
 	    RISCV32_LINUX_O_CLOEXEC | RISCV32_LINUX_O_NONBLOCK | RISCV32_LINUX_O_APPEND |
 	    RISCV32_LINUX_O_NOCTTY | RISCV32_LINUX_O_NOFOLLOW | RISCV32_LINUX_O_DIRECTORY | 0x8000U))
 		return RISCV32_LINUX_EINVAL;
-	if (riscv32_work_root(path)) {
+	if (temporary && (!(flags & RISCV32_LINUX_O_DIRECTORY) || access == RISCV32_LINUX_O_RDONLY ||
+	    (flags & (RISCV32_LINUX_O_CREAT | RISCV32_LINUX_O_EXCL | RISCV32_LINUX_O_TRUNC))))
+		return RISCV32_LINUX_EINVAL;
+	if (riscv32_work_root(path) && !temporary) {
 		if (access != RISCV32_LINUX_O_RDONLY || flags & (RISCV32_LINUX_O_TRUNC | RISCV32_LINUX_O_CREAT))
 			return RISCV32_LINUX_EISDIR;
 		if (!riscv32_linux_fd_alloc_initrd_dir(path, access, fd)) return RISCV32_LINUX_EMFILE;
 	} else {
-		if (flags & RISCV32_LINUX_O_DIRECTORY) {
+		if (temporary) {
+			if (!riscv32_work_root(path)) return RISCV32_LINUX_ENOTDIR;
+			op |= RV_WORK_TEMPORARY | RV_WORK_CREATE;
+		} else if (flags & RISCV32_LINUX_O_DIRECTORY) {
 			error = riscv32_work_stat(path, 0, NULL);
 			return error ? error : RISCV32_LINUX_ENOTDIR;
 		}
@@ -7798,6 +7806,13 @@ riscv32_linux_sys_ioctl(riscv_saved_state_t *state)
 
 	if (!riscv32_linux_fd_snapshot(fd, &source)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
+		return TRUE;
+	}
+	if (source.kind == RISCV32_LINUX_FD_WORK && request == CARIBE_WORK_PUBLISH) {
+		uint32_t error = source.accmode == RISCV32_LINUX_O_RDONLY ? RISCV32_LINUX_EBADF :
+		    riscv32_work_publish((uint32_t)source.value, arg);
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
 	if (source.kind == RISCV32_LINUX_FD_UNIX) {
