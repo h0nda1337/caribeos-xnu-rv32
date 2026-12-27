@@ -42,6 +42,7 @@
  * 2026-12-27: gather console iovecs before publishing short records across harts.
  * 2026-12-27: volatile desktop documents with OFD-aware reads, writes and rename.
  * 2026-12-27: Work notifications, scatter reads and descriptor readiness.
+ * 2026-12-27: guarded Work move and remove via a directory description.
  */
 
 #line 1
@@ -7827,6 +7828,14 @@ riscv32_linux_sys_ioctl(riscv_saved_state_t *state)
 
 	if (!riscv32_linux_fd_snapshot(fd, &source)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
+		return TRUE;
+	}
+	if (request == CARIBE_WORK_MOVE || request == CARIBE_WORK_REMOVE) {
+		uint32_t error = source.kind == RISCV32_LINUX_FD_DIR &&
+		    source.value == RV_WORK_ROOT_INO ?
+		    riscv32_work_change(request, arg) : RISCV32_LINUX_ENOTTY;
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
 	if (source.kind == RISCV32_LINUX_FD_WORK && request == CARIBE_WORK_PUBLISH) {

@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-27: bounded volatile desktop documents.
  * 2026-12-27: ordered Work directory events and XNU readiness.
+ * 2026-12-27: compare-and-change Work names with ordered notifications.
  */
 #include <kern/lock.h>
 #include <kern/misc_protos.h>
@@ -577,43 +578,27 @@ riscv32_work_publish(uint32_t ino, uint32_t user_request)
 	return error;
 }
 
-uint32_t
-riscv32_work_unlink(const char *path)
+/* Both the POSIX path operations and FileBrowser use the same locked
+ * mutation. A directory snapshot is not a reservation: validate it at
+ * commit, never in a separate stat followed by an unconditional unlink. */
+static uint32_t
+change_link(const char *old_name, const char *new_name, boolean_t exclusive,
+    const struct work_publish *guard)
 {
 	boolean_t wake = FALSE;
-	const char *name;
-	uint32_t error = leaf(path, &name);
-	work_node_t *node;
-
-	if (error) return error;
-	simple_lock(&work_lock);
-	node = lookup(name);
-	if (node) {
-		drop_link(node);
-		wake = work_event(W_DELETE, 0, name);
-	} else error = WF_ENOENT;
-	simple_unlock(&work_lock);
-	if (wake) riscv32_io_notify();
-	return error;
-}
-
-uint32_t
-riscv32_work_rename(const char *from, const char *to, boolean_t exclusive)
-{
-	boolean_t wake = FALSE;
-	const char *old_name, *new_name;
 	work_node_t *src, *dst;
-	uint32_t error;
+	uint32_t error = 0;
 
-	if (riscv32_work_root(from) || riscv32_work_root(to)) return WF_EBUSY;
-	error = leaf(from, &old_name);
-	if (!error) error = leaf(to, &new_name);
-	if (error) return error;
 	simple_lock(&work_lock);
 	src = lookup(old_name);
-	dst = lookup(new_name);
-	if (!src) error = WF_ENOENT;
-	else if (dst && exclusive) error = WF_EEXIST;
+	dst = new_name ? lookup(new_name) : NULL;
+	if (guard && (!src || src->st.ino != guard->expected_ino ||
+	    src->st.mtime_ns != guard->expected_mtime_ns)) error = WF_ESTALE;
+	else if (!src) error = WF_ENOENT;
+	else if (!new_name) {
+		drop_link(src);
+		wake = work_event(W_DELETE, 0, old_name);
+	} else if (dst && exclusive) error = WF_EEXIST;
 	else if (dst != src) {
 		if (dst) drop_link(dst);
 		strlcpy(src->name, new_name, sizeof(src->name));
@@ -625,6 +610,52 @@ riscv32_work_rename(const char *from, const char *to, boolean_t exclusive)
 	simple_unlock(&work_lock);
 	if (wake) riscv32_io_notify();
 	return error;
+}
+
+uint32_t
+riscv32_work_unlink(const char *path)
+{
+	const char *name;
+	uint32_t error = leaf(path, &name);
+	return error ? error : change_link(name, NULL, FALSE, NULL);
+}
+
+uint32_t
+riscv32_work_rename(const char *from, const char *to, boolean_t exclusive)
+{
+	const char *old_name, *new_name;
+	uint32_t error;
+
+	if (riscv32_work_root(from) || riscv32_work_root(to)) return WF_EBUSY;
+	error = leaf(from, &old_name);
+	if (!error) error = leaf(to, &new_name);
+	return error ? error : change_link(old_name, new_name, exclusive, NULL);
+}
+
+struct work_move {
+	struct work_publish source;
+	char destination[64];
+};
+typedef char work_move_size[sizeof(struct work_move) == 144 ? 1 : -1];
+
+uint32_t
+riscv32_work_change(uint32_t request, uint32_t user_request)
+{
+	struct work_move req;
+	struct work_publish *src = &req.source;
+	boolean_t move = request == CARIBE_WORK_MOVE;
+	uint32_t error;
+
+	if (!move && request != CARIBE_WORK_REMOVE) return WF_EINVAL;
+	if (riscv32_copyin(user_request, &req, move ? sizeof(req) : sizeof(*src)))
+		return WF_EFAULT;
+	if (src->abi != CARIBE_WORK_ABI || !src->expected_ino ||
+	    src->name[sizeof(src->name) - 1U] ||
+	    (move && req.destination[sizeof(req.destination) - 1U])) return WF_EINVAL;
+	error = validate_name(src->name);
+	if (!error && move) error = validate_name(req.destination);
+	return error ? error : change_link(src->name,
+	    move ? req.destination : NULL, TRUE, src);
 }
 
 boolean_t

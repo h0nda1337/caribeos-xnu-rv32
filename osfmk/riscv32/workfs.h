@@ -28,6 +28,7 @@
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-27: bounded volatile desktop documents.
  * 2026-12-27: per-open-description Work directory notifications.
+ * 2026-12-27: guarded namespace changes on the Work directory.
  */
 #ifndef _RISCV32_WORKFS_H_
 #define _RISCV32_WORKFS_H_
@@ -53,6 +54,8 @@
 
 #define CARIBE_WORK_ABI 0x00010000U
 #define CARIBE_WORK_PUBLISH 0x40505701U
+#define CARIBE_WORK_MOVE 0x40905702U
+#define CARIBE_WORK_REMOVE 0x40505703U
 
 typedef struct {
 	uint32_t ino, mode, size, links;
@@ -66,6 +69,7 @@ boolean_t riscv32_work_root(const char *path);
 uint32_t riscv32_work_stat(const char *path, uint32_t ino, riscv32_work_stat_t *info);
 uint32_t riscv32_work_open(const char *path, uint32_t operation, uint32_t mode, uint32_t *ino);
 void riscv32_work_close(uint32_t ino, boolean_t writable);
+uint32_t riscv32_work_change(uint32_t request, uint32_t user_request);
 uint32_t riscv32_work_watch_new(uint32_t id);
 void riscv32_work_watch_release(uint32_t id);
 uint32_t riscv32_work_watch_set(uint32_t id, uint32_t mask, uint32_t *wd);
