@@ -120,9 +120,12 @@ extern kern_return_t thread_create(task_t task, thread_t *new_thread);
 #define RISCV32_LINUX_GATE14_STAGE_COMPLETE 0x1fU
 /* Eight shared 2 MiB image banks, not four permanent ELF/PT_INTERP pairs. */
 #define RISCV32_LINUX_EXEC_FIXED_SLOTS	8U
-#define RISCV32_LINUX_EXEC_ARENA_SLOTS	12U
-#define EXEC_POOL_PAGES (RISCV32_LINUX_EXEC_FIXED_SLOTS * RISCV32_LINUX_UMODE_MAX_PAGES - \
-    (RISCV32_LINUX_EXEC_ARENA_SLOTS - RISCV32_LINUX_EXEC_FIXED_SLOTS) * RISCV32_LINUX_STACK_PAGES)
+#define RISCV32_LINUX_EXEC_POOL_SLOTS	12U
+#define RISCV32_LINUX_EXEC_ARENA_SLOTS	16U
+#define EXEC_IMAGES_FOR(slots) (RISCV32_LINUX_EXEC_FIXED_SLOTS * RISCV32_LINUX_UMODE_MAX_PAGES - \
+    ((slots) - RISCV32_LINUX_EXEC_FIXED_SLOTS) * RISCV32_LINUX_STACK_PAGES)
+#define EXEC_POOL_PAGES EXEC_IMAGES_FOR(RISCV32_LINUX_EXEC_POOL_SLOTS)
+#define EXEC_DESKTOP_PAGES EXEC_IMAGES_FOR(RISCV32_LINUX_EXEC_ARENA_SLOTS)
 #define RISCV32_LINUX_EXEC_ENOENT	2U
 #define RISCV32_LINUX_EXEC_E2BIG	7U
 #define RISCV32_LINUX_EXEC_ENOEXEC	8U
@@ -287,8 +290,8 @@ static volatile uint32_t riscv32_linux_gate10_child_errors;
 static uint32_t riscv32_linux_gate10_last_child_pid;
 static uint32_t riscv32_linux_gate10_pages_per_fork;
 static uint32_t riscv32_linux_gate10_pt_pages_per_fork;
-/* Both layouts reserve the same 17 MiB. In pool mode four more private
- * stacks replace 128 image frames; the remaining frames need not be adjacent. */
+/* All layouts share 17 MiB. Each extra stack trades 32 ELF/loan frames
+ * for a full-size private stack; the boot profile fixes the layout once. */
 typedef uint8_t exec_page_t[RISCV32_LINUX_EXEC_PAGE_SIZE];
 static union {
 	struct {
@@ -297,10 +300,17 @@ static union {
 	} fixed;
 	struct {
 		exec_page_t pages[EXEC_POOL_PAGES];
-		uint8_t stacks[RISCV32_LINUX_EXEC_ARENA_SLOTS][RISCV32_LINUX_STACK_SIZE];
+		uint8_t stacks[RISCV32_LINUX_EXEC_POOL_SLOTS][RISCV32_LINUX_STACK_SIZE];
 	} pool;
+	struct {
+		exec_page_t pages[EXEC_DESKTOP_PAGES];
+		uint8_t stacks[RISCV32_LINUX_EXEC_ARENA_SLOTS][RISCV32_LINUX_STACK_SIZE];
+	} desktop;
 } exec_storage __attribute__((aligned(RISCV32_LINUX_EXEC_PAGE_SIZE)));
 static boolean_t exec_pooled;
+static exec_page_t *exec_frames;
+static uint8_t (*exec_stacks)[RISCV32_LINUX_STACK_SIZE];
+static uint32_t exec_frame_count;
 static uint16_t exec_free_ids[EXEC_POOL_PAGES];
 static uint8_t exec_frame_owner[EXEC_POOL_PAGES];
 static uint32_t exec_free_count;
@@ -1130,14 +1140,14 @@ exec_load_bank(const riscv32_linux_exec_image_t *image,
 	if (!exec_pooled)
 		return riscv32_linux_exec_load_static_into(image, loaded_image,
 		    exec_storage.fixed.pages[bank], RISCV32_LINUX_UMODE_MAX_PAGES);
-	return exec_load_pages(image, loaded_image, exec_storage.pool.pages,
+	return exec_load_pages(image, loaded_image, exec_frames,
 	    riscv32_exec_banks[bank].count, riscv32_exec_banks[bank].ids);
 }
 
 static uint8_t *
 exec_bank_stack(uint32_t bank)
 {
-	return exec_pooled ? exec_storage.pool.stacks[bank] : exec_storage.fixed.stacks[bank];
+	return exec_pooled ? exec_stacks[bank] : exec_storage.fixed.stacks[bank];
 }
 
 static boolean_t
@@ -1165,17 +1175,27 @@ riscv32_linux_exec_arena_init(void)
 		memset(&riscv32_linux_exec_transaction_stats, 0,
 		    sizeof(riscv32_linux_exec_transaction_stats));
 		exec_pooled = riscv32_boot_arg_has("native-exec-pool");
-		riscv32_linux_exec_arena_stats.capacity = exec_pooled ?
-		    RISCV32_LINUX_EXEC_ARENA_SLOTS : RISCV32_LINUX_EXEC_FIXED_SLOTS;
+		riscv32_linux_exec_arena_stats.capacity = RISCV32_LINUX_EXEC_FIXED_SLOTS;
 		if (exec_pooled) {
-			while (exec_free_count < EXEC_POOL_PAGES) {
-				exec_free_ids[exec_free_count] = (uint16_t)(EXEC_POOL_PAGES - 1U - exec_free_count);
+			if (riscv32_boot_arg_has("native-desktop")) {
+				riscv32_linux_exec_arena_stats.capacity = RISCV32_LINUX_EXEC_ARENA_SLOTS;
+				exec_frames = exec_storage.desktop.pages;
+				exec_stacks = exec_storage.desktop.stacks;
+				exec_frame_count = EXEC_DESKTOP_PAGES;
+			} else {
+				riscv32_linux_exec_arena_stats.capacity = RISCV32_LINUX_EXEC_POOL_SLOTS;
+				exec_frames = exec_storage.pool.pages;
+				exec_stacks = exec_storage.pool.stacks;
+				exec_frame_count = EXEC_POOL_PAGES;
+			}
+			while (exec_free_count < exec_frame_count) {
+				exec_free_ids[exec_free_count] = (uint16_t)(exec_frame_count - 1U - exec_free_count);
 				exec_free_count++;
 			}
 			riscv32_early_puts("[linux-exec] pooled image slots=");
-			riscv32_early_putdec(RISCV32_LINUX_EXEC_ARENA_SLOTS);
+			riscv32_early_putdec(riscv32_linux_exec_arena_stats.capacity);
 			riscv32_early_puts(" frames=");
-			riscv32_early_putdec(EXEC_POOL_PAGES);
+			riscv32_early_putdec(exec_frame_count);
 			riscv32_early_puts("\n");
 		}
 		__sync_synchronize();
@@ -1200,7 +1220,7 @@ exec_claim_frames(uint32_t bank, uint32_t count)
 		panic("riscv32: exec frame accounting");
 	for (i = 0; i < count; i++) {
 		id = exec_free_ids[--exec_free_count];
-		if (id >= EXEC_POOL_PAGES || exec_frame_owner[id])
+		if (id >= exec_frame_count || exec_frame_owner[id])
 			panic("riscv32: exec frame already owned");
 		exec_frame_owner[id] = (uint8_t)(bank + 1U);
 		riscv32_exec_banks[bank].ids[i] = (uint16_t)id;
@@ -1215,8 +1235,8 @@ exec_release_bank(uint32_t bank)
 
 	for (i = 0; i < riscv32_exec_banks[bank].count; i++) {
 		id = riscv32_exec_banks[bank].ids[i];
-		if (id >= EXEC_POOL_PAGES || exec_frame_owner[id] != bank + 1U ||
-		    exec_free_count >= EXEC_POOL_PAGES)
+		if (id >= exec_frame_count || exec_frame_owner[id] != bank + 1U ||
+		    exec_free_count >= exec_frame_count)
 			panic("riscv32: exec frame release mismatch");
 		exec_frame_owner[id] = 0U;
 		exec_free_ids[exec_free_count++] = (uint16_t)id;
@@ -1342,7 +1362,7 @@ riscv32_linux_exec_arena_release_id(uint32_t owner_pid, uint32_t arena_id)
 	exec_release_bank(slot);
 	riscv32_linux_exec_arena_stats.in_use--;
 	if (exec_pooled && !riscv32_linux_exec_arena_stats.in_use &&
-	    exec_free_count + exec_borrowed != EXEC_POOL_PAGES)
+	    exec_free_count + exec_borrowed != exec_frame_count)
 		panic("riscv32: exec pool frame leak");
 	riscv32_linux_exec_arena_stats.total_frees++;
 	simple_unlock(&riscv32_linux_exec_arena_lock);
@@ -1383,7 +1403,7 @@ riscv32_linux_exec_get_arena_stats(riscv32_linux_exec_arena_stats_t *stats)
 	simple_lock(&riscv32_linux_exec_arena_lock);
 	*stats = riscv32_linux_exec_arena_stats;
 	if (exec_pooled) {
-		stats->frames = EXEC_POOL_PAGES;
+		stats->frames = exec_frame_count;
 		stats->free_frames = exec_free_count;
 		stats->borrowed = exec_borrowed;
 		stats->borrow_peak = exec_borrow_peak;
@@ -1498,9 +1518,9 @@ exec_backing_address(uint32_t index)
 {
 	if (index < RISCV32_LINUX_USER_BACKING_PAGES)
 		return riscv32_linux_user_backing_pages[index];
-	if (!exec_pooled || index >= USER_BACKING_IDS)
+	if (!exec_pooled || index - RISCV32_LINUX_USER_BACKING_PAGES >= exec_frame_count)
 		panic("riscv32: invalid private frame");
-	return exec_storage.pool.pages[index - RISCV32_LINUX_USER_BACKING_PAGES];
+	return exec_frames[index - RISCV32_LINUX_USER_BACKING_PAGES];
 }
 
 static uint32_t
@@ -1514,7 +1534,7 @@ exec_borrow_frame(void)
 		return USER_BACKING_IDS;
 	}
 	id = exec_free_ids[--exec_free_count];
-	if (id >= EXEC_POOL_PAGES || exec_frame_owner[id])
+	if (id >= exec_frame_count || exec_frame_owner[id])
 		panic("riscv32: borrowed frame already owned");
 	exec_frame_owner[id] = EXEC_FRAME_BORROWED;
 	if (++exec_borrowed > exec_borrow_peak) exec_borrow_peak = exec_borrowed;
@@ -1526,8 +1546,8 @@ static void
 exec_return_frame(uint32_t id)
 {
 	simple_lock(&riscv32_linux_exec_arena_lock);
-	if (id >= EXEC_POOL_PAGES || exec_frame_owner[id] != EXEC_FRAME_BORROWED ||
-	    !exec_borrowed || exec_free_count >= EXEC_POOL_PAGES)
+	if (id >= exec_frame_count || exec_frame_owner[id] != EXEC_FRAME_BORROWED ||
+	    !exec_borrowed || exec_free_count >= exec_frame_count)
 		panic("riscv32: borrowed frame release mismatch");
 	exec_frame_owner[id] = 0U;
 	exec_free_ids[exec_free_count++] = (uint16_t)id;
@@ -1662,7 +1682,7 @@ riscv32_linux_exec_get_user_backing_stats(
 	}
 	riscv32_linux_user_backing_init();
 	simple_lock(&riscv32_linux_user_backing_lock);
-	stats->capacity_pages = exec_pooled ? USER_BACKING_IDS : RISCV32_LINUX_USER_BACKING_PAGES;
+	stats->capacity_pages = RISCV32_LINUX_USER_BACKING_PAGES + exec_frame_count;
 	stats->in_use_pages = riscv32_linux_user_backing_in_use;
 	stats->high_watermark_pages =
 	    riscv32_linux_user_backing_high_watermark;
