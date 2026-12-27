@@ -40,6 +40,7 @@
  * 2026-12-26: anonymous files backed by shared Sv32 area objects.
  * 2026-12-26: descriptor-based waits, event counters and absolute timer deadlines.
  * 2026-12-27: gather console iovecs before publishing short records across harts.
+ * 2026-12-27: volatile desktop documents with OFD-aware reads, writes and rename.
  */
 
 #line 1
@@ -64,6 +65,7 @@
 #include "io_wait.h"
 #include "io_events.h"
 #include "unix_socket.h"
+#include "workfs.h"
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 #include <kern/misc_protos.h>
@@ -319,6 +321,7 @@
 #define RISCV32_LINUX_FD_PTS 33U
 #define RISCV32_LINUX_FD_UNIX 34U
 #define RISCV32_LINUX_FD_MEMFD 35U
+#define RISCV32_LINUX_FD_WORK 36U
 #define RISCV32_LINUX_DEV_PTMX 0x0502U
 #define RISCV32_LINUX_DEV_PTS 0x8800U
 #define RISCV32_LINUX_INO_DEV_PTS 0x0500U
@@ -437,6 +440,12 @@
 #define RISCV32_LINUX_O_WRONLY	1U
 #define RISCV32_LINUX_O_RDWR		2U
 #define RISCV32_LINUX_O_NONBLOCK	04000U
+#define RISCV32_LINUX_O_CREAT 0100U
+#define RISCV32_LINUX_O_EXCL 0200U
+#define RISCV32_LINUX_O_TRUNC 01000U
+#define RISCV32_LINUX_O_APPEND 02000U
+#define RISCV32_LINUX_EXDEV 18U
+#define RISCV32_LINUX_EBUSY 16U
 #define RISCV32_LINUX_O_CLOEXEC	02000000U
 #define RISCV32_LINUX_O_NOFOLLOW 00400000U
 #define RISCV32_LINUX_O_DIRECTORY 00200000U
@@ -534,6 +543,25 @@ typedef struct riscv32_linux_open_file_description {
 	riscv32_linux_initrd_file_t file;
 	char dir_path[RISCV32_LINUX_PROCESS_PATH_MAX];
 } riscv32_linux_fd_t;
+
+static boolean_t
+riscv32_linux_ram_file(uint32_t kind)
+{
+	return kind == RISCV32_LINUX_FD_MEMFD || kind == RISCV32_LINUX_FD_WORK;
+}
+
+static boolean_t
+riscv32_linux_work_node(const riscv32_linux_fd_t *desc)
+{
+	return desc->kind == RISCV32_LINUX_FD_WORK ||
+	    (desc->kind == RISCV32_LINUX_FD_DIR && desc->value == RV_WORK_ROOT_INO);
+}
+
+static uint32_t
+riscv32_linux_mutable_flags(uint32_t kind)
+{
+	return RISCV32_LINUX_O_NONBLOCK | (kind == RISCV32_LINUX_FD_WORK ? RISCV32_LINUX_O_APPEND : 0);
+}
 
 typedef struct riscv32_linux_pipe {
 	uint32_t used;
@@ -750,7 +778,8 @@ riscv32_linux_ofd_init(void)
 	    0U, 1U)) {
 		simple_lock_init(&riscv32_linux_ofd_pool_lock, 0);
 		riscv32_unix_init();
-	riscv32_events_init();
+		riscv32_events_init();
+		riscv32_work_init();
 		simple_lock_init(&riscv32_linux_pipe_pool_lock, 0);
 		simple_lock_init(&riscv32_linux_vm_scratch_lock, 0);
 		simple_lock_init(&riscv32_linux_vm_call_lock, 0);
@@ -949,6 +978,8 @@ riscv32_linux_ofd_release(uint32_t ofd_id)
 		riscv32_unix_close((uint32_t)ofd->value);
 	if (ofd->kind == RISCV32_LINUX_FD_MEMFD && ofd->value)
 		riscv32_memfd_close((uint32_t)ofd->value);
+	if (ofd->kind == RISCV32_LINUX_FD_WORK && ofd->value)
+		riscv32_work_close((uint32_t)ofd->value);
 	if (riscv32_linux_is_pty(ofd->kind))
 		riscv32_pty_close(ofd->kind == RISCV32_LINUX_FD_PTMX, (uint32_t)ofd->value);
 	riscv32_linux_pipe_release_fd(ofd);
@@ -1770,7 +1801,7 @@ riscv32_linux_fd_set_open_flags(uint32_t fd, uint32_t flags)
 	}
 	riscv32_linux_ofd_lock(desc);
 	desc->status_flags = desc->accmode |
-	    (flags & RISCV32_LINUX_O_NONBLOCK);
+	    (flags & riscv32_linux_mutable_flags(desc->kind));
 	riscv32_linux_ofd_unlock(desc);
 	entry->descriptor_flags = (flags & RISCV32_LINUX_O_CLOEXEC) != 0 ?
 	    RISCV32_LINUX_FD_CLOEXEC : 0;
@@ -1865,7 +1896,7 @@ riscv32_linux_fd_alloc_initrd_dir(const char *path, uint32_t accmode,
 		return FALSE;
 	}
 	riscv32_linux_copy_cstr(desc->dir_path, sizeof(desc->dir_path), path);
-	desc->value = 8;
+	desc->value = riscv32_work_root(path) ? RV_WORK_ROOT_INO : 8;
 	if (fd_out != (uint32_t *)0) {
 		*fd_out = fd;
 	}
@@ -2033,7 +2064,7 @@ riscv32_linux_fd_is_output(uint32_t fd)
 	    riscv32_linux_is_pty(source.kind) ||
 	    source.kind == RISCV32_LINUX_FD_NULL ||
 	    source.kind == RISCV32_LINUX_FD_PIPE ||
-	    source.kind == RISCV32_LINUX_FD_MEMFD ||
+	    riscv32_linux_ram_file(source.kind) ||
 	    source.kind == RISCV32_LINUX_FD_UNIX ||
 	    source.kind == RISCV32_LINUX_FD_EVENTFD) &&
 	    source.accmode != RISCV32_LINUX_O_RDONLY;
@@ -3422,6 +3453,13 @@ riscv32_linux_proc_caribe_resources_text(void)
 	riscv32_linux_resource_append_u32(&cursor, &remaining, "memfds", memfiles);
 	riscv32_linux_resource_append_u32(&cursor, &remaining, "memfd_views", memviews);
 	riscv32_linux_resource_append_u32(&cursor, &remaining, "memfd_pages", mempages);
+	if (riscv32_work_mounted()) {
+		uint32_t used, opens, bytes;
+		riscv32_work_usage(&used, &opens, &bytes);
+		riscv32_linux_resource_append_u32(&cursor, &remaining, "work_nodes", used);
+		riscv32_linux_resource_append_u32(&cursor, &remaining, "work_open", opens);
+		riscv32_linux_resource_append_u32(&cursor, &remaining, "work_bytes", bytes);
+	}
 	riscv32_linux_text_append_char(&cursor, &remaining, '\n');
 	return riscv32_linux_proc_caribe_resources;
 }
@@ -4108,7 +4146,7 @@ riscv32_linux_proc_self_fdinfo_data(uint32_t fd, const uint8_t **data,
 	if (!riscv32_linux_fd_snapshot(fd, &snapshot)) {
 		return FALSE;
 	}
-	if (desc->kind == RISCV32_LINUX_FD_INITRD || desc->kind == RISCV32_LINUX_FD_MEMFD) {
+	if (desc->kind == RISCV32_LINUX_FD_INITRD || riscv32_linux_ram_file(desc->kind)) {
 		pos = desc->offset;
 	}
 	riscv32_linux_zero(riscv32_linux_proc_self_fdinfo,
@@ -4120,9 +4158,10 @@ riscv32_linux_proc_self_fdinfo_data(uint32_t fd, const uint8_t **data,
 	    desc->status_flags |
 	    ((desc->descriptor_flags & RISCV32_LINUX_FD_CLOEXEC) != 0 ?
 	    RISCV32_LINUX_O_CLOEXEC : 0));
-	riscv32_linux_text_append_cstr(&cursor, &remaining, "\nmnt_id:\t1\nino:\t");
+	riscv32_linux_text_append_cstr(&cursor, &remaining, riscv32_linux_work_node(desc) ?
+	    "\nmnt_id:\t2\nino:\t" : "\nmnt_id:\t1\nino:\t");
 	riscv32_linux_text_append_dec(&cursor, &remaining,
-	    desc->kind == RISCV32_LINUX_FD_MEMFD || desc->kind == RISCV32_LINUX_FD_UNIX ?
+	    riscv32_linux_work_node(desc) || desc->kind == RISCV32_LINUX_FD_MEMFD || desc->kind == RISCV32_LINUX_FD_UNIX ?
 	    (uint32_t)desc->value : 100U + fd);
 	riscv32_linux_text_append_cstr(&cursor, &remaining, "\n");
 	*data = (const uint8_t *)(const void *)riscv32_linux_proc_self_fdinfo;
@@ -4197,17 +4236,20 @@ riscv32_linux_proc_path_kind(const char *path)
 static const char *
 riscv32_linux_proc_mounts_text(void)
 {
-	return "initrd / initrd ro,relatime 0 0\n"
+#define WORK_MOUNT "workfs " RV_WORK_ROOT " tmpfs rw,nosuid,nodev,noexec 0 0\n"
+	static const char mounts[] = WORK_MOUNT
+	    "initrd / initrd ro,relatime 0 0\n"
 	    "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
 	    "devtmpfs /dev devtmpfs rw,nosuid 0 0\n";
+	return riscv32_work_mounted() ? mounts : mounts + sizeof(WORK_MOUNT) - 1U;
+#undef WORK_MOUNT
 }
 
 static const char *
 riscv32_linux_proc_filesystems_text(void)
 {
-	return "nodev\tproc\n"
-	    "nodev\tdevtmpfs\n"
-	    "\tinitrd\n";
+	static const char systems[] = "nodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\n\tinitrd\n";
+	return riscv32_work_mounted() ? systems : systems + sizeof("nodev\ttmpfs\n") - 1U;
 }
 
 static const char *
@@ -4647,6 +4689,7 @@ riscv32_linux_path_exists(const char *path)
 	uint32_t fd;
 
 	return riscv32_linux_path_is_synthetic_dir(path) ||
+	    (riscv32_work_path(path) && !riscv32_work_stat(path, 0, NULL)) ||
 	    riscv32_linux_initrd_dir_exists(path) ||
 	    riscv32_linux_streq(path, "/dev/console") ||
 	    riscv32_linux_streq(path, "/dev/tty") ||
@@ -4667,6 +4710,7 @@ riscv32_linux_path_is_dir_existing(const char *path)
 	riscv32_linux_initrd_file_t file;
 
 	if (riscv32_linux_path_is_synthetic_dir(path) ||
+	    riscv32_work_root(path) ||
 	    riscv32_linux_initrd_dir_exists(path)) {
 		return TRUE;
 	}
@@ -4826,6 +4870,8 @@ riscv32_linux_fd_link_target(uint32_t fd, char *target,
 	case RISCV32_LINUX_FD_NULL:
 		riscv32_linux_copy_cstr(target, target_size, "/dev/null");
 		return TRUE;
+	case RISCV32_LINUX_FD_WORK:
+		return riscv32_work_readlink((uint32_t)desc->value, target, target_size);
 	case RISCV32_LINUX_FD_DIR:
 	case RISCV32_LINUX_FD_MEMFD:
 	case RISCV32_LINUX_FD_INITRD:
@@ -5018,6 +5064,47 @@ riscv32_linux_self_image(char *path, uint32_t size)
 	return TRUE;
 }
 
+static uint32_t
+riscv32_linux_open_work(const char *path, uint32_t flags, uint32_t mode, uint32_t *fd)
+{
+	uint32_t access = flags & RISCV32_LINUX_O_ACCMODE;
+	uint32_t op = 0, error, ino;
+
+	if (access > RISCV32_LINUX_O_RDWR || flags & ~(RISCV32_LINUX_O_ACCMODE |
+	    RISCV32_LINUX_O_CREAT | RISCV32_LINUX_O_EXCL | RISCV32_LINUX_O_TRUNC |
+	    RISCV32_LINUX_O_CLOEXEC | RISCV32_LINUX_O_NONBLOCK | RISCV32_LINUX_O_APPEND |
+	    RISCV32_LINUX_O_NOCTTY | RISCV32_LINUX_O_NOFOLLOW | RISCV32_LINUX_O_DIRECTORY | 0x8000U))
+		return RISCV32_LINUX_EINVAL;
+	if (riscv32_work_root(path)) {
+		if (access != RISCV32_LINUX_O_RDONLY || flags & (RISCV32_LINUX_O_TRUNC | RISCV32_LINUX_O_CREAT))
+			return RISCV32_LINUX_EISDIR;
+		if (!riscv32_linux_fd_alloc_initrd_dir(path, access, fd)) return RISCV32_LINUX_EMFILE;
+	} else {
+		if (flags & RISCV32_LINUX_O_DIRECTORY) {
+			error = riscv32_work_stat(path, 0, NULL);
+			return error ? error : RISCV32_LINUX_ENOTDIR;
+		}
+		if (access != RISCV32_LINUX_O_WRONLY) op |= RV_WORK_READ;
+		if (access != RISCV32_LINUX_O_RDONLY) op |= RV_WORK_WRITE;
+		if (flags & RISCV32_LINUX_O_CREAT) op |= RV_WORK_CREATE;
+		if (flags & RISCV32_LINUX_O_EXCL) op |= RV_WORK_EXCLUSIVE;
+		if (flags & RISCV32_LINUX_O_TRUNC) {
+			if (!(op & RV_WORK_WRITE)) return RISCV32_LINUX_EACCES;
+			op |= RV_WORK_TRUNCATE;
+		}
+		/* Reserve the descriptor first: EMFILE must not truncate a document. */
+		if (!riscv32_linux_fd_alloc(RISCV32_LINUX_FD_WORK, access, NULL, fd)) return RISCV32_LINUX_EMFILE;
+		error = riscv32_work_open(path, op, mode & ~riscv32_linux_umask, &ino);
+		if (error) {
+			(void)riscv32_linux_fd_close_number(*fd);
+			return error;
+		}
+		riscv32_linux_fd_get(*fd)->value = ino;
+	}
+	(void)riscv32_linux_fd_set_open_flags(*fd, flags);
+	return 0;
+}
+
 static boolean_t
 riscv32_linux_sys_openat(riscv_saved_state_t *state)
 {
@@ -5049,6 +5136,12 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 		return TRUE;
 	}
 
+	if (riscv32_work_path(path)) {
+		error = riscv32_linux_open_work(path, flags, state->thread.x[RISCV_X_A3], &fd);
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, fd);
+		return TRUE;
+	}
 	if (riscv32_linux_streq(path, "/proc/self/exe")) {
 		if ((flags & RISCV32_LINUX_O_NOFOLLOW) != 0) {
 			error = RISCV32_LINUX_ELOOP;
@@ -5147,7 +5240,7 @@ riscv32_linux_sys_openat(riscv_saved_state_t *state)
 			riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 			return TRUE;
 		}
-		if (source.kind == RISCV32_LINUX_FD_UNIX || source.kind == RISCV32_LINUX_FD_MEMFD ||
+		if (source.kind == RISCV32_LINUX_FD_UNIX || riscv32_linux_ram_file(source.kind) ||
 		    riscv32_linux_counter_kind(source.kind)) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_ENXIO);
 			return TRUE;
@@ -5292,7 +5385,7 @@ riscv32_linux_memfd_create(uint32_t user_name, uint32_t flags, uint32_t *result)
 }
 
 static uint32_t
-riscv32_linux_memfd_seek(riscv_saved_state_t *state, riscv32_linux_fd_t *desc)
+riscv32_linux_ram_seek(riscv_saved_state_t *state, riscv32_linux_fd_t *desc)
 {
 	uint32_t hi = state->thread.x[RISCV_X_A1], lo = state->thread.x[RISCV_X_A2];
 	uint32_t base = 0;
@@ -5307,7 +5400,12 @@ riscv32_linux_memfd_seek(riscv_saved_state_t *state, riscv32_linux_fd_t *desc)
 		base = desc->offset;
 		break;
 	case RISCV32_LINUX_SEEK_END:
-		if (riscv32_memfd_info((uint32_t)desc->value, &base, NULL))
+		if (desc->kind == RISCV32_LINUX_FD_DIR) return RISCV32_LINUX_EINVAL;
+		if (desc->kind == RISCV32_LINUX_FD_WORK) {
+			riscv32_work_stat_t info;
+			if (riscv32_work_stat(NULL, (uint32_t)desc->value, &info)) return RISCV32_LINUX_EBADF;
+			base = info.size;
+		} else if (riscv32_memfd_info((uint32_t)desc->value, &base, NULL))
 			return RISCV32_LINUX_EBADF;
 		break;
 	default:
@@ -5323,7 +5421,7 @@ riscv32_linux_memfd_seek(riscv_saved_state_t *state, riscv32_linux_fd_t *desc)
 }
 
 static uint32_t
-riscv32_linux_memfd_rw(riscv_saved_state_t *state, riscv32_linux_fd_t *desc,
+riscv32_linux_ram_rw(riscv_saved_state_t *state, riscv32_linux_fd_t *desc,
     uint32_t call, uint32_t *total)
 {
 	uint32_t address = state->thread.x[RISCV_X_A1], length = state->thread.x[RISCV_X_A2];
@@ -5349,6 +5447,14 @@ riscv32_linux_memfd_rw(riscv_saved_state_t *state, riscv32_linux_fd_t *desc,
 		vec[0].length = length;
 	}
 
+	if (desc->kind == RISCV32_LINUX_FD_WORK) {
+		if (desc->accmode == (writing ? RISCV32_LINUX_O_RDONLY : RISCV32_LINUX_O_WRONLY))
+			return RISCV32_LINUX_EBADF;
+		error = riscv32_work_io((uint32_t)desc->value, &offset, vec, count, writing,
+		    (desc->status_flags & RISCV32_LINUX_O_APPEND) != 0, total);
+		if (!error && !indexed) desc->offset = offset;
+		return error;
+	}
 	for (i = 0; i < count && *total < limit; i++) {
 		uint32_t done, n = vec[i].length;
 		if (n > limit - *total) n = limit - *total;
@@ -5363,7 +5469,7 @@ riscv32_linux_memfd_rw(riscv_saved_state_t *state, riscv32_linux_fd_t *desc,
 }
 
 static boolean_t
-riscv32_linux_memfd_call(riscv_saved_state_t *state, uint32_t call)
+riscv32_linux_ram_call(riscv_saved_state_t *state, uint32_t call)
 {
 	uint32_t fd = state->thread.x[RISCV_X_A0];
 	uint32_t a1 = state->thread.x[RISCV_X_A1], a2 = state->thread.x[RISCV_X_A2];
@@ -5379,7 +5485,8 @@ riscv32_linux_memfd_call(riscv_saved_state_t *state, uint32_t call)
 		error = RISCV32_LINUX_EBADF;
 		goto out;
 	}
-	if (desc->kind != RISCV32_LINUX_FD_MEMFD) {
+	if (!riscv32_linux_ram_file(desc->kind) &&
+	    !(call == RISCV32_LINUX_SYS_LLSEEK && riscv32_linux_work_node(desc))) {
 		error = desc->kind == RISCV32_LINUX_FD_INITRD ?
 		    RISCV32_LINUX_EROFS : RISCV32_LINUX_EINVAL;
 		goto out;
@@ -5390,6 +5497,9 @@ riscv32_linux_memfd_call(riscv_saved_state_t *state, uint32_t call)
 	case RISCV32_LINUX_SYS_FTRUNCATE64:
 		if (a2 & 0x80000000U) error = RISCV32_LINUX_EINVAL;
 		else if (a2) error = RISCV32_LINUX_EFBIG;
+		else if (desc->kind == RISCV32_LINUX_FD_WORK)
+			error = desc->accmode == RISCV32_LINUX_O_RDONLY ? RISCV32_LINUX_EINVAL :
+			    riscv32_work_truncate(key, a1);
 		else error = riscv32_memfd_truncate(key, a1);
 		break;
 	case RISCV32_LINUX_SYS_FCNTL:
@@ -5398,10 +5508,10 @@ riscv32_linux_memfd_call(riscv_saved_state_t *state, uint32_t call)
 		else error = riscv32_memfd_seal(key, a2);
 		break;
 	case RISCV32_LINUX_SYS_LLSEEK:
-		error = riscv32_linux_memfd_seek(state, desc);
+		error = riscv32_linux_ram_seek(state, desc);
 		break;
 	default:
-		error = riscv32_linux_memfd_rw(state, desc, call, &result);
+		error = riscv32_linux_ram_rw(state, desc, call, &result);
 		break;
 	}
 	riscv32_linux_ofd_unlock(desc);
@@ -5520,6 +5630,7 @@ riscv32_linux_unix_pin(riscv32_unix_io_t *io)
 			if (io->rights.count == RV_UNIX_RIGHTS_MAX) return RISCV32_LINUX_EINVAL;
 			/* Reject socket cycles, devices, procfs and native endpoints. */
 			switch (file->kind) {
+			case RISCV32_LINUX_FD_WORK:
 			case RISCV32_LINUX_FD_MEMFD:
 			case RISCV32_LINUX_FD_INITRD:
 			case RISCV32_LINUX_FD_NULL:
@@ -5753,6 +5864,16 @@ riscv32_linux_sys_faccessat(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
+	if (riscv32_work_path(path)) {
+		uint32_t access = state->thread.x[RISCV_X_A2];
+		riscv32_work_stat_t info;
+		error = riscv32_work_stat(path, 0, &info);
+		if (access & ~7U) error = RISCV32_LINUX_EINVAL;
+		else if (!error && (access & ~(info.mode >> 6))) error = RISCV32_LINUX_EACCES;
+		if (error) riscv32_linux_return_errno(state, error);
+		else riscv32_linux_return_value(state, 0);
+		return TRUE;
+	}
 	if (!riscv32_linux_path_exists(path)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 		return TRUE;
@@ -5869,23 +5990,54 @@ riscv32_linux_sys_linkat(riscv_saved_state_t *state)
 	return TRUE;
 }
 
-static boolean_t
-riscv32_linux_sys_renameat(riscv_saved_state_t *state)
+static uint32_t
+riscv32_linux_path_at(uint32_t dirfd, uint32_t user, char *path)
 {
-	uint32_t user_old = state->thread.x[RISCV_X_A1];
-	uint32_t user_new = state->thread.x[RISCV_X_A3];
-	char old_path[RISCV32_LINUX_PATH_MAX];
-	char new_path[RISCV32_LINUX_PATH_MAX];
+	char raw[RISCV32_LINUX_PATH_MAX];
+	uint32_t error = riscv32_linux_copyin_path(user, raw, sizeof(raw));
+	return error ? error : riscv32_linux_resolve_path_at(dirfd, raw, path, RISCV32_LINUX_PATH_MAX);
+}
 
-	if (!riscv32_linux_copyin_path_arg(state, user_old, old_path) ||
-	    !riscv32_linux_copyin_path_arg(state, user_new, new_path)) {
-		return TRUE;
+static boolean_t
+riscv32_linux_sys_unlinkat(riscv_saved_state_t *state)
+{
+	uint32_t flags = state->thread.x[RISCV_X_A2];
+	char path[RISCV32_LINUX_PATH_MAX];
+	uint32_t error = riscv32_linux_path_at(state->thread.x[RISCV_X_A0],
+	    state->thread.x[RISCV_X_A1], path);
+
+	if (flags & ~0x200U) error = RISCV32_LINUX_EINVAL;
+	if (!error) {
+		if (!riscv32_work_path(path))
+			error = riscv32_linux_path_exists(path) ? RISCV32_LINUX_EROFS : RISCV32_LINUX_ENOENT;
+		else if (!flags) error = riscv32_work_unlink(path);
+		else if (riscv32_work_root(path)) error = RISCV32_LINUX_EBUSY;
+		else error = riscv32_work_stat(path, 0, NULL) ? RISCV32_LINUX_ENOENT : RISCV32_LINUX_ENOTDIR;
 	}
-	if (!riscv32_linux_path_exists(old_path)) {
-		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
-		return TRUE;
+	if (error) riscv32_linux_return_errno(state, error);
+	else riscv32_linux_return_value(state, 0);
+	return TRUE;
+}
+
+static boolean_t
+riscv32_linux_sys_renameat(riscv_saved_state_t *state, uint32_t flags)
+{
+	char old_path[RISCV32_LINUX_PATH_MAX], new_path[RISCV32_LINUX_PATH_MAX];
+	uint32_t error = riscv32_linux_path_at(state->thread.x[RISCV_X_A0],
+	    state->thread.x[RISCV_X_A1], old_path);
+	if (!error) error = riscv32_linux_path_at(state->thread.x[RISCV_X_A2],
+	    state->thread.x[RISCV_X_A3], new_path);
+	if (!error) {
+		boolean_t old_work = riscv32_work_path(old_path);
+		boolean_t new_work = riscv32_work_path(new_path);
+		if (flags & ~1U) error = RISCV32_LINUX_EINVAL;
+		else if (old_work && new_work)
+			error = riscv32_work_rename(old_path, new_path, flags != 0);
+		else if (!riscv32_linux_path_exists(old_path)) error = RISCV32_LINUX_ENOENT;
+		else error = old_work != new_work ? RISCV32_LINUX_EXDEV : RISCV32_LINUX_EROFS;
 	}
-	riscv32_linux_return_errno(state, RISCV32_LINUX_EROFS);
+	if (error) riscv32_linux_return_errno(state, error);
+	else riscv32_linux_return_value(state, 0);
 	return TRUE;
 }
 
@@ -6075,8 +6227,8 @@ riscv32_linux_sys_read(riscv_saved_state_t *state)
 	uint32_t paddr;
 
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_READ);
+	if (desc && riscv32_linux_ram_file(desc->kind))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_READ);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
@@ -6345,8 +6497,8 @@ riscv32_linux_sys_readv(riscv_saved_state_t *state)
 		return TRUE;
 	}
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_READV);
+	if (desc && riscv32_linux_ram_file(desc->kind))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_READV);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
@@ -6402,8 +6554,8 @@ riscv32_linux_sys_pread64(riscv_saved_state_t *state)
 	uint32_t error;
 
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_PREAD64);
+	if (desc && riscv32_linux_ram_file(desc->kind))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_PREAD64);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
@@ -6745,7 +6897,7 @@ riscv32_linux_sys_fcntl(riscv_saved_state_t *state)
 	}
 	if (desc->kind == RISCV32_LINUX_FD_MEMFD &&
 	    (cmd == RISCV32_LINUX_F_ADD_SEALS || cmd == RISCV32_LINUX_F_GET_SEALS))
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_FCNTL);
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_FCNTL);
 	if (!riscv32_linux_fd_snapshot(fd, &source)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
@@ -6776,7 +6928,7 @@ riscv32_linux_sys_fcntl(riscv_saved_state_t *state)
 	case RISCV32_LINUX_F_SETFL:
 		riscv32_linux_ofd_lock(desc);
 		desc->status_flags = source.accmode |
-		    (arg & RISCV32_LINUX_O_NONBLOCK);
+		    (arg & riscv32_linux_mutable_flags(desc->kind));
 		riscv32_linux_ofd_unlock(desc);
 		riscv32_linux_return_value(state, 0);
 		return TRUE;
@@ -6822,8 +6974,8 @@ riscv32_linux_sys_llseek(riscv_saved_state_t *state)
 	uint32_t new_offset;
 
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_LLSEEK);
+	if (desc && (riscv32_linux_ram_file(desc->kind) || riscv32_linux_work_node(desc)))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_LLSEEK);
 	desc = riscv32_linux_fd_get(fd);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		if (riscv32_linux_fd_is_console(fd)) {
@@ -7335,6 +7487,13 @@ riscv32_linux_initrd_dir_entry(const riscv32_linux_fd_t *desc,
 		}
 		accepted++;
 	}
+	if (accepted == dynamic_index && riscv32_work_mounted() &&
+	    riscv32_linux_streq(desc->dir_path, RV_WORK_PARENT)) {
+		*name = RV_WORK_NAME;
+		*ino = RV_WORK_ROOT_INO;
+		*type = RISCV32_LINUX_DT_DIR;
+		return TRUE;
+	}
 	return FALSE;
 }
 
@@ -7378,9 +7537,10 @@ riscv32_linux_sys_getdents64(riscv_saved_state_t *state)
 	uint32_t ino;
 	uint32_t type;
 	uint32_t reclen;
-	uint32_t total = 0;
+	uint32_t total = 0, error = 0;
+	boolean_t work;
 
-	desc = riscv32_linux_fd_get(fd);
+	desc = riscv32_linux_fd_ref(fd);
 	if (desc == (riscv32_linux_fd_t *)0) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
@@ -7389,10 +7549,13 @@ riscv32_linux_sys_getdents64(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOTDIR);
 		return TRUE;
 	}
+	work = riscv32_linux_work_node(desc);
+	if (work) riscv32_linux_ofd_lock(desc);
 	for (;;) {
 		uint32_t static_count = desc->dir_kind ==
 		    RISCV32_LINUX_DIR_INITRD ? 2U :
 		    riscv32_linux_dir_static_count(desc->dir_kind);
+		uint32_t next = desc->offset + 1U;
 		boolean_t have_entry;
 
 		have_entry = riscv32_linux_dir_entry(desc->dir_kind,
@@ -7412,7 +7575,13 @@ riscv32_linux_sys_getdents64(riscv_saved_state_t *state)
 				}
 			}
 		}
-		if (!have_entry && desc->offset >= static_count) {
+		if (!have_entry && desc->offset >= static_count && riscv32_linux_work_node(desc)) {
+			uint32_t slot = desc->offset - static_count;
+			have_entry = riscv32_work_next(&slot, name_buf, sizeof(name_buf), &ino);
+			name = name_buf;
+			type = RISCV32_LINUX_DT_REG;
+			next = slot + static_count;
+		} else if (!have_entry && desc->offset >= static_count) {
 			have_entry = riscv32_linux_initrd_dir_entry(desc,
 			    desc->offset - static_count, &name, &ino, &type,
 			    name_buf, sizeof(name_buf));
@@ -7422,22 +7591,20 @@ riscv32_linux_sys_getdents64(riscv_saved_state_t *state)
 		}
 		reclen = riscv32_linux_dirent64_reclen(name);
 		if (reclen > count - total) {
-			if (total == 0) {
-				riscv32_linux_return_errno(state,
-				    RISCV32_LINUX_EINVAL);
-				return TRUE;
-			}
+			if (total == 0) error = RISCV32_LINUX_EINVAL;
 			break;
 		}
 		if (!riscv32_linux_copyout_dirent64(user_dirent + total, ino,
-		    desc->offset + 1U, type, name, reclen)) {
-			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
-			return TRUE;
+		    next, type, name, reclen)) {
+			if (total == 0) error = RISCV32_LINUX_EFAULT;
+			break;
 		}
 		total += reclen;
-		desc->offset++;
+		desc->offset = next;
 	}
-	riscv32_linux_return_value(state, total);
+	if (work) riscv32_linux_ofd_unlock(desc);
+	if (error) riscv32_linux_return_errno(state, error);
+	else riscv32_linux_return_value(state, total);
 	return TRUE;
 }
 
@@ -7461,8 +7628,8 @@ riscv32_linux_sys_write(riscv_saved_state_t *state)
 		limit = RISCV32_LINUX_WRITE_MAX;
 	}
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_WRITE);
+	if (desc && riscv32_linux_ram_file(desc->kind))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_WRITE);
 	if (desc && desc->kind == RISCV32_LINUX_FD_UNIX)
 		return riscv32_linux_socket_call(state, RISCV32_LINUX_SYS_WRITE);
 	if (desc && riscv32_linux_counter_kind(desc->kind))
@@ -7525,8 +7692,8 @@ riscv32_linux_sys_writev(riscv_saved_state_t *state)
 	}
 
 	desc = riscv32_linux_fd_ref(fd);
-	if (desc && desc->kind == RISCV32_LINUX_FD_MEMFD)
-		return riscv32_linux_memfd_call(state, RISCV32_LINUX_SYS_WRITEV);
+	if (desc && riscv32_linux_ram_file(desc->kind))
+		return riscv32_linux_ram_call(state, RISCV32_LINUX_SYS_WRITEV);
 	if (desc && desc->kind == RISCV32_LINUX_FD_UNIX)
 		return riscv32_linux_socket_call(state, RISCV32_LINUX_SYS_WRITEV);
 	if (desc && riscv32_linux_counter_kind(desc->kind))
@@ -7794,24 +7961,40 @@ riscv32_linux_sys_ioctl(riscv_saved_state_t *state)
 }
 
 static boolean_t
-riscv32_linux_copyout_stat64_ino(uint32_t user_stat, uint32_t mode,
-    uint32_t rdev, uint32_t size, uint32_t ino)
+riscv32_linux_pack_stat64(uint32_t user_stat, uint32_t mode,
+    uint32_t rdev, uint32_t size, uint32_t ino,
+    const riscv32_work_stat_t *work)
 {
 	uint8_t st[RISCV32_LINUX_STAT64_SIZE];
 
 	riscv32_linux_zero(st, sizeof(st));
-	riscv32_linux_put_u64le(st, 0, 1);
+	riscv32_linux_put_u64le(st, 0, work ? 2 : 1);
 	riscv32_linux_put_u64le(st, 8, ino);
 	riscv32_linux_put_u32le(st, 16, mode);
-	riscv32_linux_put_u32le(st, 20, 1);
+	riscv32_linux_put_u32le(st, 20, work ? work->links : 1);
 	riscv32_linux_put_u32le(st, 24, 0);
 	riscv32_linux_put_u32le(st, 28, 0);
 	riscv32_linux_put_u64le(st, 32, rdev);
 	riscv32_linux_put_u64le(st, 48, size);
 	riscv32_linux_put_u32le(st, 56, 4096);
-	riscv32_linux_put_u64le(st, 64, 0);
+	riscv32_linux_put_u64le(st, 64, work ? (size + 511U) / 512U : 0);
 
+	if (work) {
+		riscv32_linux_put_u32le(st, 72, work->atime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(st, 76, work->atime_ns % NSEC_PER_SEC);
+		riscv32_linux_put_u32le(st, 80, work->mtime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(st, 84, work->mtime_ns % NSEC_PER_SEC);
+		riscv32_linux_put_u32le(st, 88, work->ctime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(st, 92, work->ctime_ns % NSEC_PER_SEC);
+	}
 	return riscv32_copyout(st, user_stat, sizeof(st)) == 0;
+}
+
+static boolean_t
+riscv32_linux_copyout_stat64_ino(uint32_t user_stat, uint32_t mode,
+    uint32_t rdev, uint32_t size, uint32_t ino)
+{
+	return riscv32_linux_pack_stat64(user_stat, mode, rdev, size, ino, NULL);
 }
 
 static boolean_t
@@ -7891,8 +8074,9 @@ riscv32_linux_copyout_file_stat64(uint32_t user_stat,
 }
 
 static boolean_t
-riscv32_linux_copyout_statx(uint32_t user_statx, uint32_t mode,
-    uint32_t rdev, uint32_t size, uint32_t ino)
+riscv32_linux_pack_statx(uint32_t user_statx, uint32_t mode,
+    uint32_t rdev, uint32_t size, uint32_t ino,
+    const riscv32_work_stat_t *work)
 {
 	uint8_t stx[RISCV32_LINUX_STATX_SIZE];
 
@@ -7900,22 +8084,37 @@ riscv32_linux_copyout_statx(uint32_t user_statx, uint32_t mode,
 	riscv32_linux_put_u32le(stx, 0, RISCV32_LINUX_STATX_BASIC_STATS);
 	riscv32_linux_put_u32le(stx, 4, 4096);
 	riscv32_linux_put_u64le(stx, 8, 0);
-	riscv32_linux_put_u32le(stx, 16, 1);
+	riscv32_linux_put_u32le(stx, 16, work ? work->links : 1);
 	riscv32_linux_put_u32le(stx, 20, 0);
 	riscv32_linux_put_u32le(stx, 24, 0);
 	riscv32_linux_put_u16le(stx, 28, mode);
 	riscv32_linux_put_u64le(stx, 32, ino);
 	riscv32_linux_put_u64le(stx, 40, size);
-	riscv32_linux_put_u64le(stx, 48, 0);
+	riscv32_linux_put_u64le(stx, 48, work ? (size + 511U) / 512U : 0);
 	riscv32_linux_put_u64le(stx, 56, RISCV32_LINUX_STATX_BASIC_STATS);
 	if (rdev != 0) {
 		riscv32_linux_put_u32le(stx, 128, rdev >> 8);
 		riscv32_linux_put_u32le(stx, 132, rdev & 0xffU);
 	}
 	riscv32_linux_put_u32le(stx, 136, 0);
-	riscv32_linux_put_u32le(stx, 140, 1);
-	riscv32_linux_put_u64le(stx, 144, 1);
+	riscv32_linux_put_u32le(stx, 140, work ? 2 : 1);
+	riscv32_linux_put_u64le(stx, 144, work ? 2 : 1);
+	if (work) {
+		riscv32_linux_put_u64le(stx, 64, work->atime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(stx, 72, work->atime_ns % NSEC_PER_SEC);
+		riscv32_linux_put_u64le(stx, 112, work->mtime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(stx, 120, work->mtime_ns % NSEC_PER_SEC);
+		riscv32_linux_put_u64le(stx, 96, work->ctime_ns / NSEC_PER_SEC);
+		riscv32_linux_put_u32le(stx, 104, work->ctime_ns % NSEC_PER_SEC);
+	}
 	return riscv32_copyout(stx, user_statx, sizeof(stx)) == 0;
+}
+
+static boolean_t
+riscv32_linux_copyout_statx(uint32_t user_statx, uint32_t mode,
+    uint32_t rdev, uint32_t size, uint32_t ino)
+{
+	return riscv32_linux_pack_statx(user_statx, mode, rdev, size, ino, NULL);
 }
 
 static boolean_t
@@ -8006,6 +8205,28 @@ riscv32_linux_memfd_stat(const riscv32_linux_fd_t *desc, uint32_t user, boolean_
 	    riscv32_linux_copyout_stat64_ino(user, mode, 0, size, ino);
 }
 
+static uint32_t
+riscv32_linux_work_stat(const char *path, uint32_t ino, uint32_t user, boolean_t extended)
+{
+	riscv32_work_stat_t st;
+	boolean_t ok;
+	uint32_t error = riscv32_work_stat(path, ino, &st);
+	if (error) return error;
+	ok = extended ? riscv32_linux_pack_statx(user, st.mode, 0, st.size, st.ino, &st) :
+	    riscv32_linux_pack_stat64(user, st.mode, 0, st.size, st.ino, &st);
+	return ok ? 0 : RISCV32_LINUX_EFAULT;
+}
+
+static boolean_t
+riscv32_linux_sys_work_stat(riscv_saved_state_t *state, const char *path, uint32_t ino,
+    uint32_t user, boolean_t extended)
+{
+	uint32_t error = riscv32_linux_work_stat(path, ino, user, extended);
+	if (error) riscv32_linux_return_errno(state, error);
+	else riscv32_linux_return_value(state, 0);
+	return TRUE;
+}
+
 static boolean_t
 riscv32_linux_copyout_fd_target_stat64(uint32_t user_stat,
     const riscv32_linux_fd_t *desc)
@@ -8021,6 +8242,8 @@ riscv32_linux_copyout_fd_target_stat64(uint32_t user_stat,
 	if (desc->kind == RISCV32_LINUX_FD_NULL) {
 		return riscv32_linux_copyout_null_stat64(user_stat);
 	}
+	if (riscv32_linux_work_node(desc))
+		return !riscv32_linux_work_stat(NULL, (uint32_t)desc->value, user_stat, FALSE);
 	if (desc->kind == RISCV32_LINUX_FD_DIR) {
 		return riscv32_linux_copyout_dir_stat64(user_stat);
 	}
@@ -8071,6 +8294,8 @@ riscv32_linux_copyout_fd_target_statx(uint32_t user_statx,
 	if (desc->kind == RISCV32_LINUX_FD_NULL) {
 		return riscv32_linux_copyout_null_statx(user_statx);
 	}
+	if (riscv32_linux_work_node(desc))
+		return !riscv32_linux_work_stat(NULL, (uint32_t)desc->value, user_statx, TRUE);
 	if (desc->kind == RISCV32_LINUX_FD_DIR) {
 		ino = desc->dir_kind == RISCV32_LINUX_DIR_INITRD ?
 		    (uint32_t)desc->value :
@@ -8129,13 +8354,30 @@ riscv32_linux_copyout_fd_link_statx(uint32_t user_statx, uint32_t fd,
 }
 
 static boolean_t
-riscv32_linux_copyout_statfs64(uint32_t user_statfs)
+riscv32_linux_copyout_statfs64(uint32_t user_statfs, boolean_t work)
 {
 	uint8_t stfs[RISCV32_LINUX_STATFS64_SIZE];
 	uint64_t blocks = RISCV32_LINUX_BOOT_RAM_SIZE /
 	    RISCV32_LINUX_MMAP_PAGE_SIZE;
 
 	riscv32_linux_zero(stfs, sizeof(stfs));
+	if (work) {
+		uint32_t used, opens, bytes;
+		riscv32_work_usage(&used, &opens, &bytes);
+		blocks = (RV_WORK_SLOTS - used) * (RV_WORK_SIZE / RISCV32_LINUX_MMAP_PAGE_SIZE);
+		riscv32_linux_put_u32le(stfs, 0, 0x01021994U); /* TMPFS_MAGIC */
+		riscv32_linux_put_u32le(stfs, 4, RISCV32_LINUX_MMAP_PAGE_SIZE);
+		riscv32_linux_put_u64le(stfs, 8, RV_WORK_SLOTS * (RV_WORK_SIZE / RISCV32_LINUX_MMAP_PAGE_SIZE));
+		riscv32_linux_put_u64le(stfs, 16, blocks);
+		riscv32_linux_put_u64le(stfs, 24, blocks);
+		riscv32_linux_put_u64le(stfs, 32, RV_WORK_SLOTS);
+		riscv32_linux_put_u64le(stfs, 40, RV_WORK_SLOTS - used);
+		riscv32_linux_put_u64le(stfs, 48, 2);
+		riscv32_linux_put_u32le(stfs, 56, RV_WORK_NAME_MAX);
+		riscv32_linux_put_u32le(stfs, 60, RISCV32_LINUX_MMAP_PAGE_SIZE);
+		riscv32_linux_put_u32le(stfs, 64, 14U); /* nosuid,nodev,noexec */
+		return riscv32_copyout(stfs, user_statfs, sizeof(stfs)) == 0;
+	}
 	riscv32_linux_put_u32le(stfs, 0, RISCV32_LINUX_HFSPLUS_SUPER_MAGIC);
 	riscv32_linux_put_u32le(stfs, 4, RISCV32_LINUX_MMAP_PAGE_SIZE);
 	riscv32_linux_put_u64le(stfs, 8, blocks);
@@ -8203,6 +8445,8 @@ riscv32_linux_sys_fstat64(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, 0);
 		return TRUE;
 	}
+	if (riscv32_linux_work_node(desc))
+		return riscv32_linux_sys_work_stat(state, NULL, (uint32_t)desc->value, user_stat, FALSE);
 	if (desc->kind == RISCV32_LINUX_FD_DIR) {
 		if (!riscv32_linux_copyout_dir_stat64(user_stat)) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
@@ -8243,11 +8487,12 @@ static boolean_t
 riscv32_linux_sys_statfs64(riscv_saved_state_t *state)
 {
 	uint32_t user_path = state->thread.x[RISCV_X_A0];
-	uint32_t user_statfs = state->thread.x[RISCV_X_A1];
+	uint32_t user_statfs = state->thread.x[RISCV_X_A1] == RISCV32_LINUX_STATFS64_SIZE ?
+	    state->thread.x[RISCV_X_A2] : state->thread.x[RISCV_X_A1];
 	char path[RISCV32_LINUX_PATH_MAX];
 	int error;
 
-	error = riscv32_linux_copyin_path(user_path, path, sizeof(path));
+	error = riscv32_linux_path_at(RISCV32_LINUX_AT_FDCWD, user_path, path);
 	if (error != 0) {
 		riscv32_linux_return_errno(state, (uint32_t)error);
 		return TRUE;
@@ -8256,7 +8501,7 @@ riscv32_linux_sys_statfs64(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, RISCV32_LINUX_ENOENT);
 		return TRUE;
 	}
-	if (!riscv32_linux_copyout_statfs64(user_statfs)) {
+	if (!riscv32_linux_copyout_statfs64(user_statfs, riscv32_work_path(path))) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 		return TRUE;
 	}
@@ -8268,14 +8513,15 @@ static boolean_t
 riscv32_linux_sys_fstatfs64(riscv_saved_state_t *state)
 {
 	uint32_t fd = state->thread.x[RISCV_X_A0];
-	uint32_t user_statfs = state->thread.x[RISCV_X_A1];
+	uint32_t user_statfs = state->thread.x[RISCV_X_A1] == RISCV32_LINUX_STATFS64_SIZE ?
+	    state->thread.x[RISCV_X_A2] : state->thread.x[RISCV_X_A1];
 	riscv32_linux_fd_t source;
 
 	if (!riscv32_linux_fd_snapshot(fd, &source)) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EBADF);
 		return TRUE;
 	}
-	if (!riscv32_linux_copyout_statfs64(user_statfs)) {
+	if (!riscv32_linux_copyout_statfs64(user_statfs, riscv32_linux_work_node(&source))) {
 		riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 		return TRUE;
 	}
@@ -8345,6 +8591,8 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 			riscv32_linux_return_value(state, 0);
 			return TRUE;
 		}
+		if (riscv32_linux_work_node(desc))
+			return riscv32_linux_sys_work_stat(state, NULL, (uint32_t)desc->value, user_stat, FALSE);
 		if (desc->kind == RISCV32_LINUX_FD_DIR) {
 			if (!riscv32_linux_copyout_dir_stat64(user_stat)) {
 				riscv32_linux_return_errno(state,
@@ -8422,6 +8670,8 @@ riscv32_linux_sys_fstatat64(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
+	if (riscv32_work_path(path))
+		return riscv32_linux_sys_work_stat(state, path, 0, user_stat, FALSE);
 	if (riscv32_linux_fdinfo_path_number(path, &fdinfo_fd)) {
 		if (!riscv32_linux_proc_self_fdinfo_data(fdinfo_fd,
 		    &proc_data, &proc_size)) {
@@ -8599,6 +8849,8 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 			riscv32_linux_return_value(state, 0);
 			return TRUE;
 		}
+		if (riscv32_linux_work_node(desc))
+			return riscv32_linux_sys_work_stat(state, NULL, (uint32_t)desc->value, user_statx, TRUE);
 		if (desc->kind == RISCV32_LINUX_FD_DIR) {
 			uint32_t ino = desc->dir_kind == RISCV32_LINUX_DIR_INITRD ?
 			    (uint32_t)desc->value :
@@ -8684,6 +8936,8 @@ riscv32_linux_sys_statx(riscv_saved_state_t *state)
 		riscv32_linux_return_errno(state, error);
 		return TRUE;
 	}
+	if (riscv32_work_path(path))
+		return riscv32_linux_sys_work_stat(state, path, 0, user_statx, TRUE);
 	if (riscv32_linux_fdinfo_path_number(path, &fdinfo_fd)) {
 		if (!riscv32_linux_proc_self_fdinfo_data(fdinfo_fd,
 		    &proc_data, &proc_size)) {
@@ -12529,14 +12783,13 @@ riscv32_linux_syscall_dispatch(riscv_saved_state_t *state,
 		return riscv32_linux_sys_readonly_create_path(state,
 		    state->thread.x[RISCV_X_A1]);
 	case RISCV32_LINUX_SYS_UNLINKAT:
-		return riscv32_linux_sys_readonly_existing_path(state,
-		    state->thread.x[RISCV_X_A1]);
+		return riscv32_linux_sys_unlinkat(state);
 	case RISCV32_LINUX_SYS_SYMLINKAT:
 		return riscv32_linux_sys_symlinkat(state);
 	case RISCV32_LINUX_SYS_LINKAT:
 		return riscv32_linux_sys_linkat(state);
 	case RISCV32_LINUX_SYS_RENAMEAT:
-		return riscv32_linux_sys_renameat(state);
+		return riscv32_linux_sys_renameat(state, 0);
 	case RISCV32_LINUX_SYS_STATFS64:
 		return riscv32_linux_sys_statfs64(state);
 	case RISCV32_LINUX_SYS_FSTATFS64:
@@ -12544,7 +12797,7 @@ riscv32_linux_syscall_dispatch(riscv_saved_state_t *state,
 	case RISCV32_LINUX_SYS_MEMFD_CREATE:
 	case RISCV32_LINUX_SYS_PWRITE64:
 	case RISCV32_LINUX_SYS_FTRUNCATE64:
-		return riscv32_linux_memfd_call(state, syscall_number);
+		return riscv32_linux_ram_call(state, syscall_number);
 	case RISCV32_LINUX_SYS_FACCESSAT:
 		return riscv32_linux_sys_faccessat(state);
 	case RISCV32_LINUX_SYS_CHDIR:
@@ -12793,7 +13046,7 @@ riscv32_linux_syscall_dispatch(riscv_saved_state_t *state,
 	case RISCV32_LINUX_SYS_SENDMMSG:
 		return riscv32_linux_socket_call(state, syscall_number);
 	case RISCV32_LINUX_SYS_RENAMEAT2:
-		return riscv32_linux_sys_renameat(state);
+		return riscv32_linux_sys_renameat(state, state->thread.x[RISCV_X_A4]);
 	case RISCV32_LINUX_SYS_GETRANDOM:
 		return riscv32_linux_sys_getrandom(state);
 	case RISCV32_LINUX_SYS_EXECVEAT:

@@ -2,6 +2,7 @@
 # Experimental RISC-V 32-bit support files.
 # CARIBEOS MODIFICATION NOTICE: 2026-10-12, add the native graphics driver.
 # 2026-12-26: native PTY with independent line discipline.
+# 2026-12-27: optional volatile Work directory.
 #
 
 osfmk/riscv32/bootstrap.c	standard
@@ -22,6 +23,7 @@ osfmk/riscv32/linux_signal.c	standard
 osfmk/riscv32/linux_syscall.c	standard
 osfmk/riscv32/io_wait.c		standard
 osfmk/riscv32/io_events.c	standard
+osfmk/riscv32/workfs.c	standard
 osfmk/riscv32/unix_socket.c	standard
 osfmk/riscv32/tty.c		standard
 osfmk/riscv32/pty.c		standard

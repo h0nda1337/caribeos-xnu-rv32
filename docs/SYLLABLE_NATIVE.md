@@ -121,3 +121,33 @@ initrd path limit. This does not implement general symlink traversal.
 fraction of RAM. Per-process private pages in `/proc/caribe/resources`
 measure a different pool. See runtime `-Mode tools-check`, `-Mode pty-check`
 and `-Mode terminal-check`.
+
+## Volatile Documents
+
+The exact boot token `native-work` requests one bounded, flat directory
+at `/home/guest/Desktop/Work`. XNU mounts it only when the initrd supplies
+the parent and no file or directory would be hidden. Without the token,
+the existing directory contents and resource report are unchanged.
+
+This is a small filesystem in the RV32 process personality, not a writable
+initrd, HFS+ driver, general vnode layer or persistent storage. Neither the
+CBX boot disk nor the firmware is modified. The 16 nodes have fixed 16 KiB
+backing each in the kernel BSS. This reservation is independent of the
+shared graphics area and anonymous file pools, including on disabled boots.
+The mount reports its limits through statfs and accounts for live nodes,
+open descriptions and bytes in `/proc/caribe/resources`.
+
+Open descriptions retain nodes separately from directory links. Unlink and
+atomic rename can remove the last name while readers still hold a snapshot
+of the old inode. The last close releases an unnamed node. An OFD lock
+protects the shared offset; a separate mount lock serializes name changes
+and appends across independent descriptions. Staging at most 4096 bytes
+before committing a write vector prevents an invalid later user buffer
+from partially updating the file. Directory cookies identify slots, so
+deleting a previously returned name does not skip its successor.
+
+The companion runtime's `-Mode work-check` verifies opt-out, a pre-existing
+initrd child, Bash redirection, independent RV32 processes, directory
+cursors and cleanup on OpenSBI UP/SMP and SecureSBI SMP. File-backed mmap,
+execution, nested directories, ownership changes, hard links and persistence
+are outside this interface.
