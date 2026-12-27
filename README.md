@@ -3,30 +3,52 @@
 [![Static checks](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/static-checks.yml/badge.svg?branch=main)](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/static-checks.yml?query=branch%3Amain)
 [![Documentation checks](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/documentation-checks.yml/badge.svg?branch=main)](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/documentation-checks.yml?query=branch%3Amain)
 
-Experimental XNU-based RV32IMACSU operating system kernel with Sv32, SMP, a
-Linux personality, real processes, and interactive GNU Bash.
+CaribeOS ports Apple's open-source XNU 2050.48.11 kernel to 32-bit RISC-V.
+It runs GNU Bash 5.3.5 and Syllable Desktop on QEMU `virt` through XNU's
+Linux compatibility layer. The desktop uses neither X11 nor Wayland.
+
+![Syllable Desktop on CaribeOS with a blue wallpaper, Bash in Terminal, two files in FileBrowser and one.txt open in AEdit](docs/screenshots/syllable-desktop-rv32.png)
+
+*QEMU RV32IMACSU, OpenSBI, two harts, 256 MiB. Bash created `one.txt`;
+AEdit saved the edited text to the Work folder shown in FileBrowser.*
+[Boot walkthrough](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_GRAPHICAL.md) | [Syllable artwork credits](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/THIRD_PARTY.md#desktop-preferences-and-local-artwork)
+
+## Native Desktop
+
+Use this branch with the [matching runtime](https://github.com/h0nda1337/caribeos-runtime-rv32/tree/develop/syllable-native-v0.2).
+CaribeBootX loads the kernel and initrd from HFS+. PID 1 starts a Syllable
+session. AppServer, Desktop, Dock, Terminal, FileBrowser and AEdit run as
+separate RV32 processes. Terminal starts an interactive Bash on a PTY.
+
+XNU provides virtio GPU and input, native IPC ports, shared areas,
+semaphores, [user threads](docs/NATIVE_RAW_USER_THREADS.md), futex waits
+and private window buffers. The [Work directory](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_WORK.md)
+supports editing and change notifications in RAM. Its contents survive
+logout, not a reboot. This is a partial desktop port, not a complete
+Syllable or Darwin distribution.
+
+The [graphical tests](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_GRAPHICAL.md#workstation) cover
+OpenSBI with one and two harts and SecureSBI with two. To build the
+desktop kernel from the XNU checkout on Windows/MSYS2:
+
+```powershell
+.\tools\riscv32-link-full-stage0.ps1 -Variant self-image
+```
+
+This produces `xnu-caribeos-rv32-self-image.elf`. In the matching runtime
+checkout, run `.\testproject.ps1 -Mode graphical-check`, then
+`.\testproject.ps1 -Mode workstation -Smp 2`.
 
 CaribeOS is an independent experimental project. It is not affiliated with,
 endorsed by, or supported by Apple Inc. It is not macOS, is not a complete
 Darwin distribution, and is not production ready.
 
-This repository is based on Apple's open-source XNU 2050.48.11 release and
-contains the RV32 port used by CaribeOS. The companion
-[CaribeOS runtime repository](https://github.com/h0nda1337/caribeos-runtime-rv32)
-owns CaribeBootX, the HFS+ image builder, userland, QEMU runners, and semantic
-gates.
+This repository contains the RV32 kernel port. The
+[companion runtime](https://github.com/h0nda1337/caribeos-runtime-rv32/tree/develop/syllable-native-v0.2)
+contains CaribeBootX, the HFS+ image builder, userland and QEMU runners.
 
-The badges above report the public static and documentation checks. They do not
-represent a full kernel build or the preserved long-form boot suites.
-
-The separate `develop/graphics-v0.1` branch adds a native virtio GPU/input
-backend and corrects private userspace brk/mmap backing. See
-[graphics development](docs/GRAPHICS_V0_1.md). Syllable component rendering
-lives in the runtime; no Linux kernel, Wayland server or X11 server is added.
-
-`develop/syllable-native-v0.2` adds native IPC/areas/semaphores and
-[opt-in raw shared-task user threads](docs/NATIVE_RAW_USER_THREADS.md).
-Threaded musl/GNU TLS and complete Syllable AppServer/Desktop remain pending.
+The badges above cover static and documentation checks on `main`, not
+the graphical QEMU tests.
 
 ## Boot Contract
 
@@ -45,7 +67,9 @@ flowchart LR
     E --> F["GNU Bash"]
 ```
 
-QEMU must use its OpenSBI firmware and pass CaribeBootX as the kernel:
+The default QEMU path uses OpenSBI and passes CaribeBootX as the kernel.
+SecureSBI can replace OpenSBI in the two-hart desktop profile. The following
+is the bootloader invocation; the runtime adds the disk and virtio devices:
 
 ```text
 qemu-system-riscv32 -M virt -m 256 -bios default -kernel build/caribe_rv32.elf
@@ -71,7 +95,7 @@ The preserved Tranche 201 build has the following verified surface:
 The project uses Linux-compatible interfaces as an experimental personality.
 It does not embed or boot a Linux kernel.
 
-## Build
+## Build the Console Kernel
 
 On the verified Windows/MSYS2 toolchain:
 
