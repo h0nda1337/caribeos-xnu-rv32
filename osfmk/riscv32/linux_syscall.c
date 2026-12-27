@@ -39,6 +39,7 @@
  * 2026-12-26: RV32 SCM_RIGHTS with bounded queues and OFD ownership transfer.
  * 2026-12-26: anonymous files backed by shared Sv32 area objects.
  * 2026-12-26: descriptor-based waits, event counters and absolute timer deadlines.
+ * 2026-12-27: gather console iovecs before publishing short records across harts.
  */
 
 #line 1
@@ -503,7 +504,7 @@
 	(RISCV32_LINUX_UTSNAME_FIELD_LEN * RISCV32_LINUX_UTSNAME_FIELD_COUNT)
 #define RISCV32_LINUX_READ_MAX	4096U
 #define RISCV32_LINUX_WRITE_MAX	4096U
-#define RISCV32_LINUX_WRITE_CHUNK	128U
+#define RISCV32_LINUX_WRITE_CHUNK	384U
 #define RISCV32_LINUX_COPY_CHUNK	128U
 #define RISCV32_LINUX_PIPE_MAX	8U
 #define RISCV32_LINUX_PIPE_BUF	4096U
@@ -4431,33 +4432,43 @@ riscv32_linux_copyout_cstr_field(const char *src, uint32_t user_addr)
 	return riscv32_copyout(field, user_addr, sizeof(field));
 }
 
+/* libc may pass the body and terminal newline in separate iovecs. Fill
+ * one bounded record before taking the UART lock. No user copy under it. */
 static boolean_t
-riscv32_linux_write_user_bytes(uint32_t user_buf, uint32_t count,
-    uint32_t *copied_out)
+riscv32_linux_console_writev(riscv_saved_state_t *state,
+    const riscv32_unix_iovec_t *vec, uint32_t count, boolean_t discard)
 {
 	char chunk[RISCV32_LINUX_WRITE_CHUNK];
-	uint32_t copied;
-	uint32_t chunk_len;
+	uint32_t i, used = 0, sent = 0;
 
-	if (copied_out != (uint32_t *)0) {
-		*copied_out = 0;
-	}
-	if (!riscv32_user_range_valid(user_buf, count)) {
-		return FALSE;
-	}
-	for (copied = 0; copied < count; copied += chunk_len) {
-		chunk_len = count - copied;
-		if (chunk_len > sizeof(chunk)) {
-			chunk_len = sizeof(chunk);
+	for (i = 0; i < count && sent + used < RISCV32_LINUX_WRITE_MAX; ++i) {
+		uint32_t len = vec[i].length, offset = 0;
+		if (len > RISCV32_LINUX_WRITE_MAX - sent - used)
+			len = RISCV32_LINUX_WRITE_MAX - sent - used;
+		if (discard) {
+			sent += len;
+			continue;
 		}
-		if (riscv32_copyin(user_buf + copied, chunk, chunk_len) != 0) {
-			return FALSE;
-		}
-		riscv32_early_write(chunk, chunk_len);
-		if (copied_out != (uint32_t *)0) {
-			*copied_out = copied + chunk_len;
+		if (!riscv32_user_range_valid(vec[i].address, len)) goto fault;
+		while (offset < len) {
+			uint32_t n = len - offset;
+			if (n > sizeof(chunk) - used) n = sizeof(chunk) - used;
+			if (riscv32_copyin(vec[i].address + offset, chunk + used, n)) goto fault;
+			offset += n;
+			used += n;
+			if (used == sizeof(chunk)) {
+				riscv32_early_write(chunk, used);
+				sent += used;
+				used = 0;
+			}
 		}
 	}
+	riscv32_early_write(chunk, used);
+	riscv32_linux_return_value(state, sent + used);
+	return TRUE;
+fault:
+	if (sent) riscv32_linux_return_value(state, sent);
+	else riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 	return TRUE;
 }
 
@@ -7479,20 +7490,10 @@ riscv32_linux_sys_write(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, limit);
 		return TRUE;
 	}
-	if (!riscv32_linux_write_user_bytes(user_buf, limit, (uint32_t *)0)) {
-		riscv32_early_puts("[linux-syscall] write copyin EFAULT va=0x");
-		riscv32_early_puthex32(user_buf);
-		riscv32_early_puts(" pmap=0x");
-		riscv32_early_puthex32((uint32_t)(uintptr_t)riscv32_pmap_current());
-		riscv32_early_puts(" pa=0x");
-		riscv32_early_puthex32((uint32_t)pmap_extract(
-		    riscv32_pmap_current(), user_buf));
-		riscv32_early_puts("\n");
-		riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
-		return TRUE;
+	{
+		const riscv32_unix_iovec_t vec = { user_buf, limit };
+		return riscv32_linux_console_writev(state, &vec, 1U, FALSE);
 	}
-	riscv32_linux_return_value(state, limit);
-	return TRUE;
 }
 
 static boolean_t
@@ -7568,24 +7569,14 @@ riscv32_linux_sys_writev(riscv_saved_state_t *state)
 		riscv32_linux_return_value(state, total);
 		return TRUE;
 	}
-	for (i = 0; i < iovcnt && total < RISCV32_LINUX_WRITE_MAX; i++) {
-		if (riscv32_copyin(user_iov + i * RISCV32_LINUX_IOVEC_SIZE,
-		    iov, sizeof(iov)) != 0) {
+	{
+		riscv32_unix_iovec_t vec[RISCV32_LINUX_IOV_MAX];
+		if (iovcnt && riscv32_copyin(user_iov, vec, iovcnt * sizeof(vec[0]))) {
 			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
 			return TRUE;
 		}
-		len = iov[1];
-		if (len > RISCV32_LINUX_WRITE_MAX - total) {
-			len = RISCV32_LINUX_WRITE_MAX - total;
-		}
-		if (!riscv32_linux_write_user_bytes(iov[0], len, &copied)) {
-			riscv32_linux_return_errno(state, RISCV32_LINUX_EFAULT);
-			return TRUE;
-		}
-		total += copied;
+		return riscv32_linux_console_writev(state, vec, iovcnt, desc && desc->kind == RISCV32_LINUX_FD_NULL);
 	}
-	riscv32_linux_return_value(state, total);
-	return TRUE;
 }
 
 static boolean_t
