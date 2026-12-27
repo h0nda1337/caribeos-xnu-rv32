@@ -27,6 +27,7 @@
  *
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-27: bounded volatile desktop documents.
+ * 2026-12-27: ordered Work directory events and XNU readiness.
  */
 #include <kern/lock.h>
 #include <kern/misc_protos.h>
@@ -35,10 +36,13 @@
 #include <machine/timer.h>
 #include <string.h>
 #include "workfs.h"
+#include "io_wait.h"
 
 #define WF_ENOENT 2U
 #define WF_ESTALE 116U
 #define WF_EBADF 9U
+#define WF_EAGAIN 11U
+#define WF_ENFILE 23U
 #define WF_EACCES 13U
 #define WF_EFAULT 14U
 #define WF_EBUSY 16U
@@ -67,6 +71,234 @@ static work_node_t nodes[RV_WORK_SLOTS];
 static riscv32_work_stat_t root;
 static uint32_t sequence = RV_WORK_ROOT_INO;
 static uint8_t staging[RV_WORK_IO_MAX];
+
+/* One directory watch per open description. All changes, including both
+ * halves of rename, enter the queue under work_lock. Wake only after unlock.
+ * A reserved record reports overflow without overwriting older records. */
+#define W_ACCESS       0x00000001U
+#define W_MODIFY       0x00000002U
+#define W_CLOSE_WRITE  0x00000008U
+#define W_CLOSE_READ   0x00000010U
+#define W_OPEN         0x00000020U
+#define W_MOVED_FROM   0x00000040U
+#define W_MOVED_TO     0x00000080U
+#define W_CREATE       0x00000100U
+#define W_DELETE       0x00000200U
+#define W_EVENTS       0x00000fffU
+#define W_OVERFLOW     0x00004000U
+#define W_IGNORED      0x00008000U
+#define W_MASK_CREATE  0x10000000U
+#define W_MASK_ADD     0x20000000U
+#define W_ONESHOT      0x80000000U
+#define W_OPTIONS      (0x07000000U | W_MASK_CREATE | W_MASK_ADD | W_ONESHOT)
+#define W_INSTANCES    16U
+#define W_DEPTH        16U
+#define W_SLOTS        (W_DEPTH + 1U)
+#define W_HEADER       16U
+
+typedef struct {
+	int32_t wd;
+	uint32_t mask, cookie, len;
+	char name[64];
+} work_event_t;
+typedef char check_work_event[sizeof(work_event_t) == 80 && RV_WORK_NAME_MAX < 64 ? 1 : -1];
+
+typedef struct {
+	uint32_t id, wd, mask, head, count, bytes;
+	boolean_t overflow;
+	work_event_t records[W_SLOTS];
+} work_watch_t;
+
+static work_watch_t watches[W_INSTANCES];
+static uint32_t move_cookie;
+
+static work_watch_t *
+watch_for(uint32_t id)
+{
+	uint32_t i;
+	for (i = 0; i < W_INSTANCES; ++i)
+		if (watches[i].id == id) return &watches[i];
+	return NULL;
+}
+
+uint32_t
+riscv32_work_watch_new(uint32_t id)
+{
+	work_watch_t *watch;
+	simple_lock(&work_lock);
+	watch = watch_for(0);
+	if (watch) watch->id = id;
+	simple_unlock(&work_lock);
+	return watch ? 0 : WF_ENFILE;
+}
+
+void
+riscv32_work_watch_release(uint32_t id)
+{
+	work_watch_t *watch;
+	simple_lock(&work_lock);
+	watch = watch_for(id);
+	if (watch) memset(watch, 0, sizeof(*watch));
+	simple_unlock(&work_lock);
+}
+
+uint32_t
+riscv32_work_watch_set(uint32_t id, uint32_t mask, uint32_t *wd)
+{
+	work_watch_t *watch;
+	uint32_t error = 0;
+
+	if (!(mask & W_EVENTS) || (mask & ~(W_EVENTS | W_OPTIONS)) ||
+	    ((mask & W_MASK_ADD) && (mask & W_MASK_CREATE))) return WF_EINVAL;
+	simple_lock(&work_lock);
+	watch = watch_for(id);
+	if (!watch) error = WF_EBADF;
+	else if (watch->mask && (mask & W_MASK_CREATE)) error = WF_EEXIST;
+	else {
+		if (!watch->mask && ++watch->wd > INT32_MAX) watch->wd = 1;
+		if (!(mask & W_MASK_ADD)) watch->mask = 0;
+		watch->mask |= mask & (W_EVENTS | W_ONESHOT);
+		*wd = watch->wd;
+	}
+	simple_unlock(&work_lock);
+	return error;
+}
+
+static boolean_t
+watch_push(work_watch_t *watch, uint32_t mask, uint32_t cookie, const char *name)
+{
+	uint32_t tail = (watch->head + watch->count) % W_SLOTS;
+	work_event_t *event = &watch->records[tail];
+
+	if (watch->overflow) return FALSE;
+	if (watch->count && name && !cookie) {
+		work_event_t *last = &watch->records[(tail + W_DEPTH) % W_SLOTS];
+		if (last->wd == (int32_t)watch->wd && last->mask == mask &&
+		    !strcmp(last->name, name)) return FALSE;
+	}
+	memset(event, 0, sizeof(*event));
+	if (watch->count == W_DEPTH) {
+		event->wd = -1;
+		event->mask = W_OVERFLOW;
+		watch->overflow = TRUE;
+	} else {
+		event->wd = watch->wd;
+		event->mask = mask;
+		event->cookie = cookie;
+		if (name) {
+			uint32_t n = strlcpy(event->name, name, sizeof(event->name));
+			event->len = (n + W_HEADER) & ~(W_HEADER - 1U);
+		}
+	}
+	watch->count++;
+	watch->bytes += W_HEADER + event->len;
+	return TRUE;
+}
+
+static boolean_t
+work_event(uint32_t mask, uint32_t cookie, const char *name)
+{
+	uint32_t i;
+	boolean_t wake = FALSE;
+	for (i = 0; i < W_INSTANCES; ++i) {
+		work_watch_t *watch = &watches[i];
+		if (!(watch->mask & mask)) continue;
+		wake |= watch_push(watch, mask, cookie, name);
+		if (watch->mask & W_ONESHOT) {
+			watch->mask = 0;
+			wake |= watch_push(watch, W_IGNORED, 0, NULL);
+		}
+	}
+	return wake;
+}
+
+uint32_t
+riscv32_work_watch_remove(uint32_t id, uint32_t wd)
+{
+	uint32_t error = WF_EINVAL;
+	work_watch_t *watch;
+	simple_lock(&work_lock);
+	watch = watch_for(id);
+	if (watch && watch->mask && watch->wd == wd) {
+		watch->mask = 0;
+		(void)watch_push(watch, W_IGNORED, 0, NULL);
+		error = 0;
+	}
+	simple_unlock(&work_lock);
+	if (!error) riscv32_io_notify();
+	return error;
+}
+
+uint32_t
+riscv32_work_watch_pending(uint32_t id)
+{
+	uint32_t bytes;
+	work_watch_t *watch;
+	simple_lock(&work_lock);
+	watch = watch_for(id);
+	bytes = watch ? watch->bytes : 0;
+	simple_unlock(&work_lock);
+	return bytes;
+}
+
+/* readv is one byte stream: an event may straddle vectors, never reads.
+ * On a short buffer or copyout fault the incomplete record remains queued. */
+uint32_t
+riscv32_work_watch_read(uint32_t id, boolean_t nonblock,
+    const riscv32_unix_iovec_t *vec, uint32_t count, uint32_t *total)
+{
+	work_watch_t *watch;
+	uint32_t i, offset = 0, observed, error = 0;
+	uint32_t capacity = 0;
+	*total = 0;
+	for (i = 0; i < count; ++i) {
+		if (vec[i].length > (uint32_t)INT32_MAX - capacity) return WF_EINVAL;
+		capacity += vec[i].length;
+	}
+	if (!capacity) return 0;
+	for (;;) {
+		observed = riscv32_io_sequence();
+		simple_lock(&work_lock);
+		watch = watch_for(id);
+		if (watch && watch->count) break;
+		simple_unlock(&work_lock);
+		if (!watch) return WF_EBADF;
+		if (nonblock) return WF_EAGAIN;
+		error = riscv32_io_wait(riscv32_linux_process_current(), observed, FALSE, 0);
+		if (error) return error;
+	}
+	i = 0;
+	while (watch->count) {
+		work_event_t *event = &watch->records[watch->head];
+		uint32_t bytes = W_HEADER + event->len, pos = 0;
+		if (capacity < bytes) { error = WF_EINVAL; break; }
+		while (pos < bytes) {
+			uint32_t n;
+			while (i < count && offset == vec[i].length) { ++i; offset = 0; }
+			if (i == count || vec[i].address > UINT32_MAX - offset) {
+				error = WF_EFAULT;
+				break;
+			}
+			n = vec[i].length - offset;
+			if (n > bytes - pos) n = bytes - pos;
+			if (riscv32_copyout((uint8_t *)event + pos, vec[i].address + offset, n)) {
+				error = WF_EFAULT;
+				break;
+			}
+			pos += n;
+			offset += n;
+		}
+		if (error) break;
+		if (event->mask == W_OVERFLOW) watch->overflow = FALSE;
+		watch->head = (watch->head + 1U) % W_SLOTS;
+		watch->count--;
+		watch->bytes -= bytes;
+		*total += bytes;
+		capacity -= bytes;
+	}
+	simple_unlock(&work_lock);
+	return *total ? 0 : error;
+}
 
 static boolean_t
 requested(void)
@@ -223,6 +455,7 @@ riscv32_work_open(const char *path, uint32_t op, uint32_t mode, uint32_t *ino)
 	const char *name = NULL;
 	uint32_t i, error = 0;
 	work_node_t *node;
+	boolean_t wake = FALSE;
 
 	if (op & RV_WORK_TEMPORARY) {
 		if (!riscv32_work_root(path)) return WF_EINVAL;
@@ -254,6 +487,7 @@ riscv32_work_open(const char *path, uint32_t op, uint32_t mode, uint32_t *ino)
 			strlcpy(node->name, name, sizeof(node->name));
 			node->st.links = 1;
 			root.mtime_ns = root.ctime_ns = node->st.mtime_ns;
+			wake |= work_event(W_CREATE, 0, name);
 		}
 	} else {
 		if ((op & RV_WORK_CREATE) && (op & RV_WORK_EXCLUSIVE)) {
@@ -265,25 +499,34 @@ riscv32_work_open(const char *path, uint32_t op, uint32_t mode, uint32_t *ino)
 			error = WF_EACCES;
 			goto out;
 		}
-		if (op & RV_WORK_TRUNCATE) resize(node, 0);
+		if (op & RV_WORK_TRUNCATE) {
+			resize(node, 0);
+			wake |= work_event(W_MODIFY, 0, name);
+		}
 	}
 	node->opens++;
 	*ino = node->st.ino;
+	if (name) wake |= work_event(W_OPEN, 0, name);
 out:
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return error;
 }
 
 void
-riscv32_work_close(uint32_t ino)
+riscv32_work_close(uint32_t ino, boolean_t writable)
 {
 	work_node_t *node;
+	boolean_t wake = FALSE;
 
 	simple_lock(&work_lock);
 	node = by_ino(ino);
 	if (!node || !node->opens) panic("riscv32: workfs stale OFD ino=%u", ino);
+	if (node->st.links)
+		wake = work_event(writable ? W_CLOSE_WRITE : W_CLOSE_READ, 0, node->name);
 	if (!--node->opens && !node->st.links) memset(node, 0, sizeof(*node));
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 }
 
 /* Wire layout shared with the runtime's include/uapi/caribe_work.h.
@@ -298,6 +541,7 @@ typedef char work_publish_size[sizeof(struct work_publish) == 80 ? 1 : -1];
 uint32_t
 riscv32_work_publish(uint32_t ino, uint32_t user_request)
 {
+	boolean_t wake = FALSE;
 	struct work_publish req;
 	work_node_t *src, *dst;
 	uint32_t error;
@@ -326,14 +570,17 @@ riscv32_work_publish(uint32_t ino, uint32_t user_request)
 		strlcpy(src->name, req.name, sizeof(src->name));
 		src->st.links = 1;
 		src->st.ctime_ns = root.mtime_ns = root.ctime_ns = riscv32_realtime_ns();
+		wake = work_event(dst ? W_MODIFY : W_CREATE, 0, req.name);
 	}
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return error;
 }
 
 uint32_t
 riscv32_work_unlink(const char *path)
 {
+	boolean_t wake = FALSE;
 	const char *name;
 	uint32_t error = leaf(path, &name);
 	work_node_t *node;
@@ -341,15 +588,19 @@ riscv32_work_unlink(const char *path)
 	if (error) return error;
 	simple_lock(&work_lock);
 	node = lookup(name);
-	if (node) drop_link(node);
-	else error = WF_ENOENT;
+	if (node) {
+		drop_link(node);
+		wake = work_event(W_DELETE, 0, name);
+	} else error = WF_ENOENT;
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return error;
 }
 
 uint32_t
 riscv32_work_rename(const char *from, const char *to, boolean_t exclusive)
 {
+	boolean_t wake = FALSE;
 	const char *old_name, *new_name;
 	work_node_t *src, *dst;
 	uint32_t error;
@@ -367,8 +618,12 @@ riscv32_work_rename(const char *from, const char *to, boolean_t exclusive)
 		if (dst) drop_link(dst);
 		strlcpy(src->name, new_name, sizeof(src->name));
 		src->st.ctime_ns = root.mtime_ns = root.ctime_ns = riscv32_realtime_ns();
+		if (!++move_cookie) ++move_cookie;
+		wake = work_event(W_MOVED_FROM, move_cookie, old_name);
+		wake |= work_event(W_MOVED_TO, move_cookie, new_name);
 	}
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return error;
 }
 
@@ -408,12 +663,17 @@ riscv32_work_next(uint32_t *index, char *name, uint32_t capacity, uint32_t *ino)
 uint32_t
 riscv32_work_truncate(uint32_t ino, uint32_t size)
 {
+	boolean_t wake = FALSE;
 	work_node_t *node;
 	if (size > RV_WORK_SIZE) return WF_EFBIG;
 	simple_lock(&work_lock);
 	node = by_ino(ino);
-	if (node) resize(node, size);
+	if (node) {
+		resize(node, size);
+		if (node->st.links) wake = work_event(W_MODIFY, 0, node->name);
+	}
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return node ? 0 : WF_EBADF;
 }
 
@@ -423,6 +683,7 @@ riscv32_work_io(uint32_t ino, uint32_t *offset, const riscv32_unix_iovec_t *vec,
 {
 	work_node_t *node;
 	uint32_t pos, i, len, n = 0, error = 0;
+	boolean_t wake = FALSE;
 
 	*total = 0;
 	simple_lock(&work_lock);
@@ -464,11 +725,13 @@ riscv32_work_io(uint32_t ino, uint32_t *offset, const riscv32_unix_iovec_t *vec,
 			if (pos + n > node->st.size) node->st.size = pos + n;
 			modified(node);
 		} else node->st.atime_ns = riscv32_realtime_ns();
+		if (node->st.links) wake = work_event(writing ? W_MODIFY : W_ACCESS, 0, node->name);
 		*offset = pos + n;
 		*total = n;
 	}
 out:
 	simple_unlock(&work_lock);
+	if (wake) riscv32_io_notify();
 	return error;
 }
 

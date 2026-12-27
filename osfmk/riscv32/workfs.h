@@ -27,6 +27,7 @@
  *
  * CARIBEOS MODIFICATION NOTICE
  * Created by h0nda1337, 2026-12-27: bounded volatile desktop documents.
+ * 2026-12-27: per-open-description Work directory notifications.
  */
 #ifndef _RISCV32_WORKFS_H_
 #define _RISCV32_WORKFS_H_
@@ -64,7 +65,14 @@ boolean_t riscv32_work_path(const char *path);
 boolean_t riscv32_work_root(const char *path);
 uint32_t riscv32_work_stat(const char *path, uint32_t ino, riscv32_work_stat_t *info);
 uint32_t riscv32_work_open(const char *path, uint32_t operation, uint32_t mode, uint32_t *ino);
-void riscv32_work_close(uint32_t ino);
+void riscv32_work_close(uint32_t ino, boolean_t writable);
+uint32_t riscv32_work_watch_new(uint32_t id);
+void riscv32_work_watch_release(uint32_t id);
+uint32_t riscv32_work_watch_set(uint32_t id, uint32_t mask, uint32_t *wd);
+uint32_t riscv32_work_watch_remove(uint32_t id, uint32_t wd);
+uint32_t riscv32_work_watch_pending(uint32_t id);
+uint32_t riscv32_work_watch_read(uint32_t id, boolean_t nonblock,
+    const riscv32_unix_iovec_t *vec, uint32_t count, uint32_t *total);
 uint32_t riscv32_work_publish(uint32_t ino, uint32_t user_request);
 uint32_t riscv32_work_unlink(const char *path);
 uint32_t riscv32_work_rename(const char *from, const char *to, boolean_t exclusive);
