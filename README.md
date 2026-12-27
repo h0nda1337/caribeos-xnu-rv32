@@ -3,21 +3,36 @@
 [![Static checks](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/static-checks.yml/badge.svg?branch=main)](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/static-checks.yml?query=branch%3Amain)
 [![Documentation checks](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/documentation-checks.yml/badge.svg?branch=main)](https://github.com/h0nda1337/caribeos-xnu-rv32/actions/workflows/documentation-checks.yml?query=branch%3Amain)
 
-Experimental XNU-based RV32IMACSU operating system kernel with Sv32, SMP, a
-Linux personality, real processes, and interactive GNU Bash.
+CaribeOS ports Apple's open-source XNU 2050.48.11 kernel to 32-bit RISC-V.
+It runs GNU Bash 5.3.5 and Syllable Desktop on QEMU `virt` through XNU's
+Linux compatibility layer. The desktop uses neither X11 nor Wayland.
+
+**Development preview.** The desktop below runs on the [Syllable branch](https://github.com/h0nda1337/caribeos-xnu-rv32/tree/develop/syllable-native-v0.2).
+The `main` branch preserves the Tranche 201 console build.
+
+![Syllable Desktop on CaribeOS with a blue wallpaper, Bash in Terminal, two files in FileBrowser and one.txt open in AEdit](docs/screenshots/syllable-desktop-rv32.png)
+
+*QEMU RV32IMACSU, OpenSBI, two harts, 256 MiB. Bash created `one.txt`;
+AEdit saved the edited text to the Work folder shown in FileBrowser.*
+[Boot walkthrough](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_GRAPHICAL.md) | [Syllable artwork credits](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/THIRD_PARTY.md#desktop-preferences-and-local-artwork)
+
+To run the preview, check out `develop/syllable-native-v0.2` in both
+[XNU](https://github.com/h0nda1337/caribeos-xnu-rv32/tree/develop/syllable-native-v0.2) and
+[the runtime](https://github.com/h0nda1337/caribeos-runtime-rv32/tree/develop/syllable-native-v0.2).
+Follow the [graphical build and boot instructions](https://github.com/h0nda1337/caribeos-runtime-rv32/blob/develop/syllable-native-v0.2/docs/SYLLABLE_GRAPHICAL.md).
+The preview is separate from the Tranche 201 release. Work files survive
+logout, but closing the VM discards them.
 
 CaribeOS is an independent experimental project. It is not affiliated with,
 endorsed by, or supported by Apple Inc. It is not macOS, is not a complete
 Darwin distribution, and is not production ready.
 
-This repository is based on Apple's open-source XNU 2050.48.11 release and
-contains the RV32 port used by CaribeOS. The companion
-[CaribeOS runtime repository](https://github.com/h0nda1337/caribeos-runtime-rv32)
-owns CaribeBootX, the HFS+ image builder, userland, QEMU runners, and semantic
-gates.
+This repository contains the RV32 kernel port. The
+[companion runtime](https://github.com/h0nda1337/caribeos-runtime-rv32/)
+contains CaribeBootX, the HFS+ image builder, userland and QEMU runners.
 
-The badges above report the public static and documentation checks. They do not
-represent a full kernel build or the preserved long-form boot suites.
+The badges above cover static and documentation checks on `main`, not
+the graphical QEMU tests.
 
 ## Boot Contract
 
